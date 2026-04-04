@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data (don't commit large data files)
+data/raw/*
+data/processed/*
+data/external/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!data/external/.gitkeep
+
+# Experiment outputs (large model files)
+experiments/logs/*
+experiments/results/*.pt
+experiments/results/*.pth
+experiments/results/*.pkl
+!experiments/logs/.gitkeep
+!experiments/results/.gitkeep
+
+# W&B
+wandb/
+
+# Checkpoints
+*.ckpt
+*.pt
+*.pth
+
+# Logs
+*.log
+
+# Paper LaTeX artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc
+paper/*.lot
+paper/*.lof
+paper/*.nav
+paper/*.snm
+paper/*.vrb
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+*.key
+
+# Cloned skills repo (already in .claude/skills)
+claude-scientific-skills/
