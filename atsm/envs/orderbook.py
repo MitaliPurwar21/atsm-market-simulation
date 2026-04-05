@@ -497,20 +497,17 @@ class OrderBook:
 
         if incoming.side == OrderSide.BUY:
             book = self._asks
-            # For buy orders, match against asks from lowest to highest
             while remaining_qty > 1e-12 and book:
                 best_key = book.keys()[0]
+                # Skip empty levels left by cancellations
+                if not book[best_key]:
+                    del book[best_key]
+                    continue
                 best_price = best_key
-                # LIMIT and IOC: only match if ask price <= order price
-                # MARKET orders have no price constraint
-                if (
-                    incoming.order_type
-                    in (
-                        OrderType.LIMIT,
-                        OrderType.IOC,
-                    )
-                    and best_price > incoming.price
-                ):
+                if incoming.order_type in (
+                    OrderType.LIMIT,
+                    OrderType.IOC,
+                ) and best_price > incoming.price:
                     break
                 remaining_qty, new_trades = self._match_at_level(
                     incoming, book, best_key, remaining_qty, OrderSide.BUY
@@ -518,20 +515,17 @@ class OrderBook:
                 trades.extend(new_trades)
         else:
             book = self._bids
-            # For sell orders, match against bids from highest to lowest
             while remaining_qty > 1e-12 and book:
                 best_key = book.keys()[0]
-                best_price = -best_key  # bids stored with negated keys
-                # LIMIT and IOC: only match if bid price >= order price
-                # MARKET orders have no price constraint
-                if (
-                    incoming.order_type
-                    in (
-                        OrderType.LIMIT,
-                        OrderType.IOC,
-                    )
-                    and best_price < incoming.price
-                ):
+                # Skip empty levels left by cancellations
+                if not book[best_key]:
+                    del book[best_key]
+                    continue
+                best_price = -best_key
+                if incoming.order_type in (
+                    OrderType.LIMIT,
+                    OrderType.IOC,
+                ) and best_price < incoming.price:
                     break
                 remaining_qty, new_trades = self._match_at_level(
                     incoming, book, best_key, remaining_qty, OrderSide.SELL
@@ -617,6 +611,7 @@ class OrderBook:
                 level.popleft()
                 if resting.order_id in self._order_index:
                     del self._order_index[resting.order_id]
+                if resting.order_id in self._order_side:
                     del self._order_side[resting.order_id]
             else:
                 # Partially filled: update quantity in place
