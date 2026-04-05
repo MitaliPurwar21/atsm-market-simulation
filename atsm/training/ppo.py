@@ -1,0 +1,479 @@
+"""Custom PPO implementation (CleanRL-style) with GAE and LSTM support.
+
+Features:
+- Rollout buffer storing (obs, action, log_prob, reward, done, value)
+- GAE advantage computation with bootstrapping on truncation
+- Clipped surrogate objective with entropy bonus
+- Gradient clipping
+- LSTM state reset on episode boundaries
+- Works with any nn.Module that has policy and value heads
+
+Source: PLAN Part 8, lines 686-701; Part 16, lines 1241-1244
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Protocol
+
+import numpy as np
+import torch
+import torch.nn as nn
+from numpy.typing import NDArray
+
+from atsm.core.constants import ADAM_EPSILON
+from atsm.core.types import PPOConfig
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Protocol for PPO-compatible networks
+# ---------------------------------------------------------------------------
+
+
+class PPONetwork(Protocol):
+    """Protocol that any PPO-compatible network must satisfy."""
+
+    def get_action_and_value(
+        self,
+        obs: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        action: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,  # action
+        torch.Tensor,  # log_prob
+        torch.Tensor,  # entropy
+        torch.Tensor,  # value
+        tuple[torch.Tensor, torch.Tensor] | None,  # new lstm_state
+    ]: ...
+
+    def get_value(
+        self,
+        obs: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor: ...
+
+    def parameters(self) -> Any: ...
+
+    def train(self, mode: bool = True) -> Any: ...
+
+
+# ---------------------------------------------------------------------------
+# Rollout Buffer
+# ---------------------------------------------------------------------------
+
+
+class RolloutBuffer:
+    """Stores rollout data for PPO updates.
+
+    Stores (obs, action, log_prob, reward, done, value) tuples collected
+    during environment interaction. Supports GAE advantage computation
+    with proper bootstrapping on truncation.
+
+    Source: PLAN Part 8, line 687
+    """
+
+    def __init__(self, buffer_size: int, obs_dim: int, action_dim: int) -> None:
+        """Initialize the rollout buffer.
+
+        Args:
+            buffer_size: Maximum number of transitions to store.
+            obs_dim: Observation dimension.
+            action_dim: Action dimension.
+        """
+        self.buffer_size = buffer_size
+        self.obs = np.zeros((buffer_size, obs_dim), dtype=np.float32)
+        self.actions = np.zeros((buffer_size, action_dim), dtype=np.float32)
+        self.log_probs = np.zeros(buffer_size, dtype=np.float32)
+        self.rewards = np.zeros(buffer_size, dtype=np.float32)
+        self.terminateds = np.zeros(buffer_size, dtype=np.float32)
+        self.values = np.zeros(buffer_size, dtype=np.float32)
+        self.advantages = np.zeros(buffer_size, dtype=np.float32)
+        self.returns = np.zeros(buffer_size, dtype=np.float32)
+        self.ptr = 0
+
+    def add(
+        self,
+        obs: NDArray[np.float64],
+        action: NDArray[np.float64],
+        log_prob: float,
+        reward: float,
+        terminated: bool,
+        value: float,
+    ) -> None:
+        """Add a transition to the buffer.
+
+        Args:
+            obs: Observation.
+            action: Action taken.
+            log_prob: Log probability of the action.
+            reward: Reward received.
+            terminated: Whether episode truly ended (NOT truncated).
+                Truncated episodes still have future value; terminated
+                episodes have V(s_terminal) = 0.
+            value: Value estimate V(s).
+        """
+        idx = self.ptr
+        self.obs[idx] = obs.astype(np.float32)
+        self.actions[idx] = action.astype(np.float32)
+        self.log_probs[idx] = log_prob
+        self.rewards[idx] = reward
+        self.terminateds[idx] = float(terminated)
+        self.values[idx] = value
+        self.ptr += 1
+
+    def compute_gae(
+        self,
+        last_value: float,
+        last_terminated: bool,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+    ) -> None:
+        """Compute Generalized Advantage Estimation (GAE).
+
+        Only TRUE terminations (not truncations) zero out the bootstrap.
+        Truncated episodes still have future value — the episode was
+        cut short by a time limit, not by the agent failing.
+
+        Reference: Schulman et al. (2015), "High-Dimensional Continuous
+        Control Using Generalized Advantage Estimation"
+
+        Source: PLAN Part 8, lines 688-693
+
+        Args:
+            last_value: V(s) for the state after the last stored step.
+                Critic estimate if ongoing/truncated, 0.0 if terminated.
+            last_terminated: Whether the last step truly terminated
+                (not truncated).
+            gamma: Discount factor.
+            gae_lambda: GAE lambda for bias-variance tradeoff.
+        """
+        n = self.ptr
+        last_gae = 0.0
+
+        for t in reversed(range(n)):
+            if t == n - 1:
+                next_non_terminal = 1.0 - float(last_terminated)
+                next_value = last_value
+            else:
+                # terminateds[t] = True only for genuine episode endings.
+                # Truncations do NOT zero the bootstrap.
+                next_non_terminal = 1.0 - self.terminateds[t]
+                next_value = self.values[t + 1]
+
+            delta = (
+                self.rewards[t]
+                + gamma * next_value * next_non_terminal
+                - self.values[t]
+            )
+            last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
+            self.advantages[t] = last_gae
+
+        self.returns[: self.ptr] = self.advantages[: self.ptr] + self.values[: self.ptr]
+
+    def get_batches(self, num_minibatches: int) -> list[dict[str, torch.Tensor]]:
+        """Split buffer into shuffled minibatches for PPO update.
+
+        Args:
+            num_minibatches: Number of minibatches to create.
+
+        Returns:
+            List of dicts, each containing tensors for one minibatch.
+        """
+        n = self.ptr
+        indices = np.arange(n)
+        np.random.shuffle(indices)
+        batch_size = n // num_minibatches
+
+        batches = []
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            idx = indices[start:end]
+            batches.append(
+                {
+                    "obs": torch.tensor(self.obs[idx], dtype=torch.float32),
+                    "actions": torch.tensor(self.actions[idx], dtype=torch.float32),
+                    "log_probs": torch.tensor(self.log_probs[idx], dtype=torch.float32),
+                    "advantages": torch.tensor(
+                        self.advantages[idx], dtype=torch.float32
+                    ),
+                    "returns": torch.tensor(self.returns[idx], dtype=torch.float32),
+                    "values": torch.tensor(self.values[idx], dtype=torch.float32),
+                }
+            )
+
+        return batches
+
+    def reset(self) -> None:
+        """Reset the buffer pointer for new rollout collection."""
+        self.ptr = 0
+
+
+# ---------------------------------------------------------------------------
+# PPO Agent
+# ---------------------------------------------------------------------------
+
+
+class PPOAgent:
+    """Proximal Policy Optimization agent.
+
+    Manages the training loop: collects rollouts, computes GAE, and
+    performs clipped surrogate updates on the policy and value networks.
+
+    Source: PLAN Part 8, lines 686-701; Part 16, lines 1241-1244
+    """
+
+    def __init__(
+        self,
+        network: Any,
+        config: PPOConfig | None = None,
+        device: torch.device | None = None,
+    ) -> None:
+        """Initialize the PPO agent.
+
+        Args:
+            network: Neural network with get_action_and_value() and
+                get_value() methods. Must be a torch.nn.Module subclass.
+            config: PPO hyperparameters. Uses defaults if None.
+            device: Torch device (cpu or cuda).
+        """
+        self.config = config or PPOConfig()
+        self.device = device or torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.network = network.to(self.device)
+        self.optimizer = torch.optim.Adam(
+            self.network.parameters(),
+            lr=self.config.lr,
+            eps=ADAM_EPSILON,
+        )
+
+    def update(self, buffer: RolloutBuffer) -> dict[str, float]:
+        """Perform PPO update from a filled rollout buffer.
+
+        Runs multiple epochs of minibatch updates with clipped surrogate
+        objective, value loss, and entropy bonus.
+
+        Source: PLAN Part 8, lines 694-696
+
+        Args:
+            buffer: Filled rollout buffer with computed advantages.
+
+        Returns:
+            Dict of training metrics (policy_loss, value_loss, entropy,
+            approx_kl, clip_fraction).
+        """
+        cfg = self.config
+
+        # Advantages are normalized per-minibatch below (not per-rollout)
+        # This matches SB3/CleanRL behavior for better training stability.
+
+        # Track metrics across all epochs
+        total_policy_loss = 0.0
+        total_value_loss = 0.0
+        total_entropy = 0.0
+        total_approx_kl = 0.0
+        total_clip_frac = 0.0
+        num_updates = 0
+
+        self.network.train()
+        kl_exceeded = False
+
+        for _epoch in range(cfg.update_epochs):
+            if kl_exceeded:
+                break
+            batches = buffer.get_batches(cfg.num_minibatches)
+
+            for batch in batches:
+                b_obs = batch["obs"].to(self.device)
+                b_actions = batch["actions"].to(self.device)
+                b_log_probs = batch["log_probs"].to(self.device)
+                b_advantages = batch["advantages"].to(self.device)
+                b_returns = batch["returns"].to(self.device)
+                b_values = batch["values"].to(self.device)
+
+                # Normalize advantages per-minibatch (SB3/CleanRL pattern)
+                b_advantages = (b_advantages - b_advantages.mean()) / (
+                    b_advantages.std() + 1e-8
+                )
+
+                # Get current policy's log_prob of the stored actions
+                _, new_log_prob, entropy, new_value, _ = (
+                    self.network.get_action_and_value(b_obs, action=b_actions)
+                )
+
+                # PPO clipped surrogate objective
+                log_ratio = new_log_prob - b_log_probs
+                ratio = torch.exp(log_ratio)
+
+                # Approximate KL divergence for monitoring + early stopping
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1) - log_ratio).mean().item()
+                    clip_frac = (
+                        (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                    )
+
+                # KL early stopping: if policy changed too much, stop updates
+                if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+                    kl_exceeded = True
+                    break
+
+                # Clipped surrogate loss
+                surr1 = ratio * b_advantages
+                surr2 = (
+                    torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
+                    * b_advantages
+                )
+                policy_loss = -torch.min(surr1, surr2).mean()
+
+                # Value loss (simple MSE — value clipping with policy clip_eps
+                # is too tight for environments with large value ranges)
+                new_value = new_value.squeeze(-1)
+                value_loss = 0.5 * ((new_value - b_returns) ** 2).mean()
+
+                # Entropy bonus (encourages exploration)
+                entropy_loss = entropy.mean()
+
+                # Total loss
+                loss = (
+                    policy_loss
+                    + cfg.value_coeff * value_loss
+                    - cfg.entropy_coeff * entropy_loss
+                )
+
+                # Gradient update
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
+                self.optimizer.step()
+
+                total_policy_loss += policy_loss.item()
+                total_value_loss += value_loss.item()
+                total_entropy += entropy_loss.item()
+                total_approx_kl += approx_kl
+                total_clip_frac += clip_frac
+                num_updates += 1
+
+        num_updates = max(num_updates, 1)
+        return {
+            "policy_loss": total_policy_loss / num_updates,
+            "value_loss": total_value_loss / num_updates,
+            "entropy": total_entropy / num_updates,
+            "approx_kl": total_approx_kl / num_updates,
+            "clip_fraction": total_clip_frac / num_updates,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Simple MLP Network for CartPole validation (Step 18)
+# ---------------------------------------------------------------------------
+
+
+class SimplePPONetwork(nn.Module):
+    """Simple MLP network for PPO validation on CartPole.
+
+    Used in Gate 6 to validate the PPO implementation solves CartPole
+    before applying it to the full student architecture.
+    """
+
+    def __init__(self, obs_dim: int, action_dim: int, hidden: int = 64) -> None:
+        """Initialize the simple network.
+
+        Args:
+            obs_dim: Observation dimension.
+            action_dim: Number of discrete actions.
+            hidden: Hidden layer size.
+        """
+        super().__init__()
+        # Separate actor/critic networks — avoids gradient interference
+        # from large value loss dominating policy learning.
+        # This matches CleanRL's CartPole architecture.
+        self.actor = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, action_dim),
+        )
+        self.critic = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, 1),
+        )
+
+        # Orthogonal initialization (SB3/CleanRL default)
+        for mod in [self.actor, self.critic]:
+            for layer in mod:
+                if isinstance(layer, nn.Linear):
+                    nn.init.orthogonal_(layer.weight, gain=np.sqrt(2))
+                    nn.init.constant_(layer.bias, 0.0)
+        # Small gain on actor output -> near-uniform initial probabilities
+        actor_out = self.actor[-1]
+        assert isinstance(actor_out, nn.Linear)
+        nn.init.orthogonal_(actor_out.weight, gain=0.01)
+        nn.init.constant_(actor_out.bias, 0.0)
+        # Standard gain=1.0 on critic output (not sqrt(2) from the loop)
+        critic_out = self.critic[-1]
+        assert isinstance(critic_out, nn.Linear)
+        nn.init.orthogonal_(critic_out.weight, gain=1.0)
+        nn.init.constant_(critic_out.bias, 0.0)
+
+    def get_action_and_value(
+        self,
+        obs: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        action: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Get action, log_prob, entropy, and value.
+
+        Args:
+            obs: Observation tensor.
+            lstm_state: Ignored (no LSTM in this simple network).
+            action: If provided, compute log_prob for this action instead
+                of sampling a new one.
+
+        Returns:
+            Tuple of (action, log_prob, entropy, value, None).
+        """
+        logits = self.actor(obs)
+        value = self.critic(obs)
+
+        from torch.distributions import Categorical
+
+        dist = Categorical(logits=logits)
+
+        if action is None:
+            action = dist.sample()
+
+        # For discrete actions stored as float, convert to long
+        action_long = action.long().squeeze(-1)
+        log_prob = dist.log_prob(action_long)
+        entropy = dist.entropy()
+
+        return action.float(), log_prob, entropy, value, None
+
+    def get_value(
+        self,
+        obs: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Get value estimate only.
+
+        Args:
+            obs: Observation tensor.
+            lstm_state: Ignored.
+
+        Returns:
+            Value tensor.
+        """
+        value: torch.Tensor = self.critic(obs)
+        return value

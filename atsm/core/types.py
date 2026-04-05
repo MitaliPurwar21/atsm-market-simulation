@@ -227,9 +227,7 @@ class MarketConfig:
                 f"initial_prices length {len(self.initial_prices)} != num_assets {n}"
             )
         if len(self.drifts) != n:
-            raise ValueError(
-                f"drifts length {len(self.drifts)} != num_assets {n}"
-            )
+            raise ValueError(f"drifts length {len(self.drifts)} != num_assets {n}")
         if len(self.volatilities) != n:
             raise ValueError(
                 f"volatilities length {len(self.volatilities)} != num_assets {n}"
@@ -489,6 +487,7 @@ class PPOConfig:
     update_epochs: int = 10
     max_grad_norm: float = 0.5
     rollout_length: int = 1000
+    target_kl: float | None = 0.015  # KL early stopping threshold (None to disable)
 
 
 @dataclass
