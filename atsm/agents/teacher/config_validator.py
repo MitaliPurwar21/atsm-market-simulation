@@ -38,6 +38,7 @@ from atsm.core.types import (
     InstitutionalParams,
     Regime,
     RegimeConfig,
+    Shock,
 )
 from atsm.envs.price_process import higham_nearest_correlation
 
@@ -139,17 +140,19 @@ def validate_teacher_config(
         ),
     }
 
-    # Correlation upper triangle: 10 values -> Higham projected matrix
-    raw_corr_values = c[6:16]
+    # Correlation upper triangle: up to 10 values -> Higham projected matrix
+    raw_corr_values = c[6:16]  # 10 slots in the action space
     corr_matrix = np.eye(base_config.num_assets, dtype=np.float64)
-    idx = 0
     n = base_config.num_assets
-    for i in range(n):
-        for j in range(i + 1, n):
+    for idx, (i, j) in enumerate(
+        (i, j) for i in range(n) for j in range(i + 1, n)
+    ):
+        if idx < len(raw_corr_values):
             val = float(np.clip(raw_corr_values[idx], -1.0, 1.0))
-            corr_matrix[i, j] = val
-            corr_matrix[j, i] = val
-            idx += 1
+        else:
+            val = 0.0  # default to uncorrelated if not enough action dims
+        corr_matrix[i, j] = val
+        corr_matrix[j, i] = val
     corr_matrix = higham_nearest_correlation(corr_matrix)
 
     # Fee rate -> [0.0001, 0.005]
@@ -165,6 +168,25 @@ def validate_teacher_config(
         float(c[18]), VOLATILITY_SCALE_MIN, VOLATILITY_SCALE_MAX
     )
 
+    # --- Build shocks from shock_count and shock_magnitude ---
+    shocks: list[Shock] = []
+    if shock_count > 0:
+        ep_len = base_config.episode_length
+        # Distribute shocks evenly across the middle 50% of the episode
+        # to avoid shocks at the very start or end
+        start_window = ep_len // 4
+        end_window = 3 * ep_len // 4
+        window_size = end_window - start_window
+        for s in range(shock_count):
+            timestep = start_window + int(window_size * (s + 0.5) / shock_count)
+            shocks.append(Shock(
+                timestep=timestep,
+                affected_asset_ids=list(range(base_config.num_assets)),
+                magnitude=-shock_magnitude,  # negative = crash
+                volatility_multiplier=2.0 + shock_magnitude * 5.0,  # scales with severity
+                duration_steps=max(20, ep_len // 20),
+            ))
+
     # --- Build MarketConfig ---
     market_config = MarketConfig(
         num_assets=base_config.num_assets,
@@ -177,6 +199,7 @@ def validate_teacher_config(
         volatilities=[v * volatility_scale for v in base_config.volatilities],
         correlation_matrix=corr_matrix,
         regime=RegimeConfig(initial=Regime(regime_idx)),
+        shocks=shocks,
     )
 
     # --- Build AgentConfigs ---

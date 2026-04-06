@@ -35,18 +35,13 @@ from gymnasium import spaces
 from numpy.typing import NDArray
 
 from atsm.core.constants import (
-    CONSTRAINT_CONVERGENCE_TOL,
-    CONSTRAINT_MAX_ITERATIONS,
     DRAWDOWN_PENALTY_LAMBDA,
     DRAWDOWN_THRESHOLD,
     DSR_A0,
     DSR_B0,
     DSR_DENOMINATOR_CLAMP,
     DSR_ETA,
-    MAX_SINGLE_ASSET_WEIGHT,
-    MIN_CASH_WEIGHT,
     MIN_TRADE_FRACTION,
-    MIN_WEIGHT,
     OPPONENT_ROLLING_WINDOW,
     TURNOVER_PENALTY_LAMBDA,
 )
@@ -89,6 +84,7 @@ class MultiAssetMarketEnv(gym.Env):
         config: MarketConfig,
         agent_configs: list[AgentConfig] | None = None,
         seed: int = 42,
+        trained_zoo_networks: dict | None = None,
     ) -> None:
         """Initialize the multi-asset market environment.
 
@@ -96,11 +92,15 @@ class MultiAssetMarketEnv(gym.Env):
             config: Market configuration (prices, drifts, volatilities, etc.).
             agent_configs: Zoo agent configurations. If None, no zoo agents.
             seed: Base random seed for all RNG streams.
+            trained_zoo_networks: Optional dict mapping AgentType to trained
+                ZooRLNetwork. If provided and rl_enabled=True, RL zoo agents
+                are created instead of rule-based ones.
         """
         super().__init__()
         self.config = config
         self._agent_configs = agent_configs or []
         self._base_seed = seed
+        self._trained_zoo_networks = trained_zoo_networks
 
         # Observation and action spaces
         # Source: PLAN Part 5, lines 388, 418-430; Part 7, line 654-655
@@ -136,11 +136,15 @@ class MultiAssetMarketEnv(gym.Env):
             config=config, rng=self._price_rng
         )
 
-        # Zoo agents (created fresh on reset)
-        self._zoo_agents = create_population(self._agent_configs, base_seed=seed + 1000)
-
-        # Student portfolio state
+        # Student portfolio state (must be set before create_population)
         self._num_assets = num_assets
+
+        # Zoo agents (created fresh on reset)
+        self._zoo_agents = create_population(
+            self._agent_configs, base_seed=seed + 1000,
+            num_assets=self._num_assets,
+            trained_networks=self._trained_zoo_networks,
+        )
         self._cash: float = 0.0
         self._positions: NDArray[np.float64] = np.zeros(num_assets, dtype=np.float64)
         self._portfolio_value: float = 0.0
@@ -171,6 +175,9 @@ class MultiAssetMarketEnv(gym.Env):
             OPPONENT_ROLLING_WINDOW, dtype=np.float64
         )
         self._cancel_rate_history: NDArray[np.float64] = np.zeros(
+            OPPONENT_ROLLING_WINDOW, dtype=np.float64
+        )
+        self._spread_history: NDArray[np.float64] = np.zeros(
             OPPONENT_ROLLING_WINDOW, dtype=np.float64
         )
 
@@ -222,7 +229,9 @@ class MultiAssetMarketEnv(gym.Env):
 
         # Reset zoo agents
         self._zoo_agents = create_population(
-            self._agent_configs, base_seed=self._base_seed + 1000
+            self._agent_configs, base_seed=self._base_seed + 1000,
+            num_assets=self._num_assets,
+            trained_networks=self._trained_zoo_networks,
         )
         for agent in self._zoo_agents:
             agent.reset()
@@ -246,6 +255,7 @@ class MultiAssetMarketEnv(gym.Env):
         self._return_history = np.zeros((28, self._num_assets), dtype=np.float64)
         self._order_flow_history = np.zeros(OPPONENT_ROLLING_WINDOW, dtype=np.float64)
         self._cancel_rate_history = np.zeros(OPPONENT_ROLLING_WINDOW, dtype=np.float64)
+        self._spread_history = np.zeros(OPPONENT_ROLLING_WINDOW, dtype=np.float64)
 
         # Fill initial price history with fundamental price
         for i in range(50):
@@ -295,7 +305,6 @@ class MultiAssetMarketEnv(gym.Env):
         self._outstanding_student_orders.clear()
 
         # --- Step 4: Zoo agents observe, cancel, act (shuffled order) ---
-        zoo_obs = self._build_zoo_observation()
         all_trades: list[Trade] = []
 
         # Shuffle zoo agent order with deterministic seed
@@ -305,7 +314,11 @@ class MultiAssetMarketEnv(gym.Env):
 
         for idx in agent_indices:
             agent = self._zoo_agents[idx]
-            agent.observe(zoo_obs)
+
+            # Build per-asset observation for this agent's traded asset
+            agent_asset_id = getattr(agent, "asset_id", 0)
+            zoo_obs_for_agent = self._build_zoo_observation(agent_asset_id)
+            agent.observe(zoo_obs_for_agent)
 
             # Cancel orders first
             cancel_ids = agent.cancel_orders()
@@ -319,6 +332,12 @@ class MultiAssetMarketEnv(gym.Env):
                 if 0 <= order.asset_id < self._num_assets:
                     trades = self._order_books[order.asset_id].submit_order(order)
                     all_trades.extend(trades)
+                    # Feed fills back to zoo agent for inventory tracking
+                    for trade in trades:
+                        if trade.buyer_agent_id == agent.agent_id:
+                            agent.inventory += trade.quantity
+                        elif trade.seller_agent_id == agent.agent_id:
+                            agent.inventory -= trade.quantity
 
         # --- Step 5: Student action -> limit orders ---
         student_trades = self._execute_student_action(action, new_prices)
@@ -368,11 +387,8 @@ class MultiAssetMarketEnv(gym.Env):
     def _project_weights(self, raw_weights: NDArray[np.float64]) -> NDArray[np.float64]:
         """Project raw action weights onto the feasible portfolio simplex.
 
-        Applies iterative clamp-and-rescale to enforce:
-            1. w_i >= 0 for all i (no short selling)
-            2. sum(w) = 1.0 (fully invested)
-            3. w_i <= 0.30 for each stock (diversification)
-            4. w_cash >= 0.05 (liquidity buffer)
+        Delegates to the canonical implementation in constraints.py which
+        handles all edge cases including target_sum < 0.
 
         Source: PLAN Part 5, lines 432-449
 
@@ -382,48 +398,9 @@ class MultiAssetMarketEnv(gym.Env):
         Returns:
             Projected weights, shape (num_assets + 1,), summing to 1.0.
         """
-        w = np.clip(raw_weights, 0.0, None)
+        from atsm.agents.student.constraints import project_weights
 
-        cash_idx = self._num_assets
-
-        for _ in range(CONSTRAINT_MAX_ITERATIONS):
-            clamped = np.zeros(len(w), dtype=bool)
-
-            # Constraint 3: cap each stock weight at 0.30
-            for i in range(self._num_assets):
-                if w[i] > MAX_SINGLE_ASSET_WEIGHT:
-                    w[i] = MAX_SINGLE_ASSET_WEIGHT
-                    clamped[i] = True
-
-            # Constraint 4: minimum cash weight 0.05
-            if w[cash_idx] < MIN_CASH_WEIGHT:
-                w[cash_idx] = MIN_CASH_WEIGHT
-                clamped[cash_idx] = True
-
-            total = float(np.sum(w))
-            if abs(total - 1.0) < CONSTRAINT_CONVERGENCE_TOL:
-                break
-
-            # Rescale only unclamped dimensions to make total = 1.0
-            unclamped_mask = ~clamped
-            unclamped_sum = float(np.sum(w[unclamped_mask]))
-            clamped_sum = float(np.sum(w[clamped]))
-            target_sum = 1.0 - clamped_sum
-
-            if unclamped_sum > 1e-12 and target_sum > 0:
-                w[unclamped_mask] *= target_sum / unclamped_sum
-            else:
-                # All clamped — distribute remainder to cash
-                w[cash_idx] += 1.0 - float(np.sum(w))
-
-        # Final safety: normalize and apply numerical floor
-        total = float(np.sum(w))
-        if total > 1e-12:
-            w = w / total
-        w = np.clip(w, MIN_WEIGHT, None)
-        w = w / float(np.sum(w))
-
-        return w
+        return project_weights(raw_weights, num_assets=self._num_assets)
 
     def _execute_student_action(
         self, weights: NDArray[np.float64], prices: NDArray[np.float64]
@@ -716,25 +693,47 @@ class MultiAssetMarketEnv(gym.Env):
         # Cancel rate (10-step rolling)
         obs[1] = float(np.mean(self._cancel_rate_history))
 
-        # Volume concentration (Herfindahl index) — placeholder
-        obs[2] = 0.0
+        # Volume concentration (Herfindahl index)
+        # Sum of squared volume shares across assets
+        total_vol = sum(
+            self._order_books[i].get_total_volume(OrderSide.BUY)
+            + self._order_books[i].get_total_volume(OrderSide.SELL)
+            for i in range(self._num_assets)
+        )
+        if total_vol > 0:
+            shares = [
+                (self._order_books[i].get_total_volume(OrderSide.BUY)
+                 + self._order_books[i].get_total_volume(OrderSide.SELL)) / total_vol
+                for i in range(self._num_assets)
+            ]
+            obs[2] = sum(s * s for s in shares)
 
-        # Spread trend (10-step) — placeholder
-        obs[3] = 0.0
+        # Spread trend: current mean spread minus 10-step-ago mean spread
+        # (history is updated once per step in _update_histories, not here,
+        # since this method is called once per zoo agent)
+        current_spreads = [
+            self._order_books[i].get_spread() or 0.0
+            for i in range(self._num_assets)
+        ]
+        current_mean_spread = float(np.mean(current_spreads))
+        obs[3] = current_mean_spread - self._spread_history[0]
 
         return obs
 
-    def _build_zoo_observation(self) -> NDArray[np.float64]:
-        """Build a simplified observation for zoo agents.
+    def _build_zoo_observation(self, asset_id: int = 0) -> NDArray[np.float64]:
+        """Build a 155-dim observation for a zoo agent trading a specific asset.
 
-        Zoo agents get a 155-dim observation (single-asset view).
-        For now, return a basic observation from the first asset.
+        Each zoo agent sees the order book, price history, and volume for
+        the asset it actually trades, not a hardcoded asset.
+
+        Args:
+            asset_id: Which asset this zoo agent trades.
 
         Returns:
             Array of shape (155,).
         """
         # 148 per-asset + 3 regime one-hot + 4 opponent
-        asset_obs = self._build_per_asset_observation(0)
+        asset_obs = self._build_per_asset_observation(asset_id)
 
         regime_onehot = np.zeros(3, dtype=np.float64)
         regime_onehot[self._price_process.get_regime()] = 1.0
@@ -803,6 +802,14 @@ class MultiAssetMarketEnv(gym.Env):
         cancel_rate = total_cancels / max(total_events, 1)
         self._cancel_rate_history = np.roll(self._cancel_rate_history, -1)
         self._cancel_rate_history[-1] = cancel_rate
+
+        # Spread history (one update per step, not per agent)
+        current_spreads = [
+            self._order_books[i].get_spread() or 0.0
+            for i in range(self._num_assets)
+        ]
+        self._spread_history = np.roll(self._spread_history, -1)
+        self._spread_history[-1] = float(np.mean(current_spreads))
 
     def _get_mid_prices(
         self, fundamental_prices: NDArray[np.float64]

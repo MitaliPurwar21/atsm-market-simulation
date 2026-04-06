@@ -488,6 +488,7 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     rollout_length: int = 1000
     target_kl: float | None = 0.015  # KL early stopping threshold (None to disable)
+    seq_len: int = 16  # Sequence chunk length for LSTM BPTT (0 = no LSTM, shuffled minibatches)
 
 
 @dataclass

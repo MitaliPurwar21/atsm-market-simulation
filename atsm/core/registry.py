@@ -101,16 +101,22 @@ def create_agent(
 def create_population(
     agent_configs: list[AgentConfig],
     base_seed: int = 42,
+    trained_networks: dict | None = None,
+    num_assets: int = 5,
 ) -> list[BaseAgent]:
     """Build a full agent population from a list of agent configurations.
 
     Creates `config.count` instances for each AgentConfig, assigning
     sequential agent IDs and deterministic per-agent seeds derived from
-    the base seed.
+    the base seed. When rl_enabled=True and a trained network is available,
+    creates an RLZooAgent (v2) instead of the rule-based version (v1).
 
     Args:
         agent_configs: List of AgentConfig, one per agent type.
         base_seed: Base random seed. Each agent gets base_seed + agent_id.
+        trained_networks: Optional dict mapping AgentType to trained
+            ZooRLNetwork instances. If provided and rl_enabled=True for
+            a config, the RL wrapper is used instead of the rule-based agent.
 
     Returns:
         List of all instantiated agents, ordered by type then instance.
@@ -122,21 +128,53 @@ def create_population(
 
     for config in agent_configs:
         name = config.agent_type.value
-        for _ in range(config.count):
+        # Use RL if a trained network exists for this type — the checkpoint
+        # is the signal, regardless of the rl_enabled flag (which may not be
+        # set on teacher-generated AgentConfigs).
+        use_rl = (
+            trained_networks is not None
+            and config.agent_type in trained_networks
+        )
+
+        for instance_idx in range(config.count):
             seed = base_seed + agent_id_counter
-            agent = create_agent(
-                name=name,
-                agent_id=agent_id_counter,
-                config=config,
-                seed=seed,
-            )
+            # Round-robin asset assignment across available assets
+            asset_id = agent_id_counter % num_assets
+
+            if use_rl:
+                from atsm.agents.zoo.rl_wrapper import RLZooAgent
+
+                agent = RLZooAgent(
+                    agent_id=agent_id_counter,
+                    agent_type=config.agent_type,
+                    config=config,
+                    seed=seed,
+                    asset_id=asset_id,
+                    network=trained_networks[config.agent_type],  # type: ignore[index]
+                )
+                logger.debug(
+                    "Created RL agent %s (id=%d, asset=%d)",
+                    name, agent_id_counter, asset_id,
+                )
+            else:
+                agent = create_agent(
+                    name=name,
+                    agent_id=agent_id_counter,
+                    config=config,
+                    seed=seed,
+                )
+                # Set asset_id for rule-based agents too
+                if hasattr(agent, "asset_id"):
+                    agent.asset_id = asset_id
+
             agents.append(agent)
             agent_id_counter += 1
 
+    rl_count = sum(1 for a in agents if hasattr(a, 'network'))
+    rule_count = len(agents) - rl_count
     logger.info(
-        "Created population of %d agents from %d configs",
-        len(agents),
-        len(agent_configs),
+        "Created population of %d agents (%d RL, %d rule-based) from %d configs",
+        len(agents), rl_count, rule_count, len(agent_configs),
     )
     return agents
 

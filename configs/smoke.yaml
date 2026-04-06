@@ -1,0 +1,56 @@
+# ATSM Smoke Test Configuration
+# Minimal parameters for quick CI/local testing (~30 seconds).
+
+name: "atsm-smoke"
+seed: 42
+wandb_project: "atsm"
+tags: ["smoke", "ci"]
+
+market:
+  num_assets: 5
+  episode_length: 50
+  tick_size: 0.01
+  fee_rate: 0.001
+  initial_prices: [100.0, 100.0, 100.0, 100.0, 100.0]
+  initial_cash: 1000000.0
+  drifts: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001]
+  volatilities: [0.002, 0.002, 0.002, 0.002, 0.002]
+
+student:
+  hidden_dim: 32
+  num_layers: 1
+  num_heads: 2
+  lstm_hidden: 32
+  dropout: 0.0
+  lr: 0.001
+  imitation_pretrain: false
+
+teacher:
+  type: "random"
+  burn_in_iterations: 2
+
+agents:
+  - agent_type: "market_maker"
+    count: 1
+  - agent_type: "noise"
+    count: 2
+
+ppo:
+  lr: 0.001
+  num_minibatches: 2
+  update_epochs: 2
+  rollout_length: 50
+
+training:
+  total_student_steps: 200
+  outer_iterations: 5
+  zoo_training_steps: 100
+  zoo_max_steps: 200
+  zoo_eval_interval: 50
+  zoo_eval_window: 5
+  checkpoint_every: 5
+  eval_every: 2
+
+evaluation:
+  seeds: [42]
+  num_eval_episodes: 2

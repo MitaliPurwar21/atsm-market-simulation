@@ -74,13 +74,14 @@ class RolloutBuffer:
     Source: PLAN Part 8, line 687
     """
 
-    def __init__(self, buffer_size: int, obs_dim: int, action_dim: int) -> None:
+    def __init__(self, buffer_size: int, obs_dim: int, action_dim: int, lstm_hidden_dim: int = 0) -> None:
         """Initialize the rollout buffer.
 
         Args:
             buffer_size: Maximum number of transitions to store.
             obs_dim: Observation dimension.
             action_dim: Action dimension.
+            lstm_hidden_dim: LSTM hidden state dimension (0 = no LSTM).
         """
         self.buffer_size = buffer_size
         self.obs = np.zeros((buffer_size, obs_dim), dtype=np.float32)
@@ -91,6 +92,10 @@ class RolloutBuffer:
         self.values = np.zeros(buffer_size, dtype=np.float32)
         self.advantages = np.zeros(buffer_size, dtype=np.float32)
         self.returns = np.zeros(buffer_size, dtype=np.float32)
+        self.lstm_hidden_dim = lstm_hidden_dim
+        if lstm_hidden_dim > 0:
+            self.lstm_h = np.zeros((buffer_size, lstm_hidden_dim), dtype=np.float32)
+            self.lstm_c = np.zeros((buffer_size, lstm_hidden_dim), dtype=np.float32)
         self.ptr = 0
 
     def add(
@@ -101,6 +106,7 @@ class RolloutBuffer:
         reward: float,
         terminated: bool,
         value: float,
+        lstm_state: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
     ) -> None:
         """Add a transition to the buffer.
 
@@ -113,6 +119,7 @@ class RolloutBuffer:
                 Truncated episodes still have future value; terminated
                 episodes have V(s_terminal) = 0.
             value: Value estimate V(s).
+            lstm_state: Optional tuple of (h, c) numpy arrays for LSTM state.
         """
         idx = self.ptr
         self.obs[idx] = obs.astype(np.float32)
@@ -121,6 +128,9 @@ class RolloutBuffer:
         self.rewards[idx] = reward
         self.terminateds[idx] = float(terminated)
         self.values[idx] = value
+        if lstm_state is not None and self.lstm_hidden_dim > 0:
+            self.lstm_h[idx] = lstm_state[0]
+            self.lstm_c[idx] = lstm_state[1]
         self.ptr += 1
 
     def compute_gae(
@@ -205,9 +215,64 @@ class RolloutBuffer:
 
         return batches
 
+    def get_sequence_batches(self, seq_len: int, num_minibatches: int) -> list[list[dict[str, torch.Tensor]]]:
+        """Split buffer into sequence chunks for LSTM-aware PPO.
+
+        Returns list of minibatches. Each minibatch is a list of chunk dicts.
+        Each chunk dict has:
+            obs: (seq_len, obs_dim)
+            actions: (seq_len, action_dim)
+            log_probs: (seq_len,)
+            advantages: (seq_len,)
+            returns: (seq_len,)
+            values: (seq_len,)
+            lstm_h_init: (lstm_hidden_dim,) -- h at start of chunk
+            lstm_c_init: (lstm_hidden_dim,) -- c at start of chunk
+
+        Args:
+            seq_len: Sequence chunk length for truncated BPTT.
+            num_minibatches: Number of minibatches to create.
+
+        Returns:
+            List of minibatches, each a list of chunk dicts.
+        """
+        n = self.ptr
+        num_chunks = n // seq_len  # truncate remainder
+
+        # Build all chunks
+        chunks = []
+        for i in range(num_chunks):
+            start = i * seq_len
+            end = start + seq_len
+            sl = slice(start, end)
+            chunks.append({
+                "obs": torch.tensor(self.obs[sl], dtype=torch.float32),
+                "actions": torch.tensor(self.actions[sl], dtype=torch.float32),
+                "log_probs": torch.tensor(self.log_probs[sl], dtype=torch.float32),
+                "advantages": torch.tensor(self.advantages[sl], dtype=torch.float32),
+                "returns": torch.tensor(self.returns[sl], dtype=torch.float32),
+                "values": torch.tensor(self.values[sl], dtype=torch.float32),
+                "lstm_h_init": torch.tensor(self.lstm_h[start], dtype=torch.float32),
+                "lstm_c_init": torch.tensor(self.lstm_c[start], dtype=torch.float32),
+            })
+
+        # Shuffle chunks (not steps within chunks!)
+        np.random.shuffle(chunks)
+
+        # Group into minibatches
+        chunks_per_batch = max(len(chunks) // num_minibatches, 1)
+        batches: list[list[dict[str, torch.Tensor]]] = []
+        for start in range(0, len(chunks), chunks_per_batch):
+            batches.append(chunks[start:start + chunks_per_batch])
+
+        return batches
+
     def reset(self) -> None:
         """Reset the buffer pointer for new rollout collection."""
         self.ptr = 0
+        if self.lstm_hidden_dim > 0:
+            self.lstm_h[:] = 0
+            self.lstm_c[:] = 0
 
 
 # ---------------------------------------------------------------------------
@@ -280,80 +345,179 @@ class PPOAgent:
         self.network.train()
         kl_exceeded = False
 
-        for _epoch in range(cfg.update_epochs):
-            if kl_exceeded:
-                break
-            batches = buffer.get_batches(cfg.num_minibatches)
+        # Choose sequence-aware or standard path
+        use_sequences = (
+            cfg.seq_len > 0
+            and hasattr(buffer, 'lstm_hidden_dim')
+            and buffer.lstm_hidden_dim > 0
+        )
 
-            for batch in batches:
-                b_obs = batch["obs"].to(self.device)
-                b_actions = batch["actions"].to(self.device)
-                b_log_probs = batch["log_probs"].to(self.device)
-                b_advantages = batch["advantages"].to(self.device)
-                b_returns = batch["returns"].to(self.device)
-                b_values = batch["values"].to(self.device)
+        if use_sequences:
+            for _epoch in range(cfg.update_epochs):
+                if kl_exceeded:
+                    break
+                seq_batches = buffer.get_sequence_batches(cfg.seq_len, cfg.num_minibatches)
 
-                # Normalize advantages per-minibatch (SB3/CleanRL pattern)
-                b_advantages = (b_advantages - b_advantages.mean()) / (
-                    b_advantages.std() + 1e-8
-                )
+                for minibatch_chunks in seq_batches:
+                    # Process each chunk sequentially, accumulate loss
+                    all_new_log_probs: list[torch.Tensor] = []
+                    all_entropies: list[torch.Tensor] = []
+                    all_new_values: list[torch.Tensor] = []
+                    all_old_log_probs: list[torch.Tensor] = []
+                    all_advantages: list[torch.Tensor] = []
+                    all_returns: list[torch.Tensor] = []
+                    all_old_values: list[torch.Tensor] = []
 
-                # Get current policy's log_prob of the stored actions
-                _, new_log_prob, entropy, new_value, _ = (
-                    self.network.get_action_and_value(b_obs, action=b_actions)
-                )
+                    for chunk in minibatch_chunks:
+                        c_obs = chunk["obs"].to(self.device)          # (seq_len, obs_dim)
+                        c_actions = chunk["actions"].to(self.device)   # (seq_len, action_dim)
+                        c_h = chunk["lstm_h_init"].to(self.device).unsqueeze(0)  # (1, hidden)
+                        c_c = chunk["lstm_c_init"].to(self.device).unsqueeze(0)  # (1, hidden)
 
-                # PPO clipped surrogate objective
-                log_ratio = new_log_prob - b_log_probs
-                ratio = torch.exp(log_ratio)
+                        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = (c_h, c_c)
 
-                # Approximate KL divergence for monitoring + early stopping
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1) - log_ratio).mean().item()
-                    clip_frac = (
-                        (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                        # Forward through chunk sequentially
+                        chunk_log_probs: list[torch.Tensor] = []
+                        chunk_entropies: list[torch.Tensor] = []
+                        chunk_values: list[torch.Tensor] = []
+
+                        for t in range(cfg.seq_len):
+                            obs_t = c_obs[t].unsqueeze(0)        # (1, obs_dim)
+                            act_t = c_actions[t].unsqueeze(0)    # (1, action_dim)
+
+                            _, lp, ent, val, lstm_state = self.network.get_action_and_value(
+                                obs_t, lstm_state=lstm_state, action=act_t
+                            )
+                            chunk_log_probs.append(lp)
+                            chunk_entropies.append(ent)
+                            chunk_values.append(val.squeeze(-1))
+
+                        all_new_log_probs.append(torch.stack(chunk_log_probs))
+                        all_entropies.append(torch.stack(chunk_entropies))
+                        all_new_values.append(torch.stack(chunk_values))
+                        all_old_log_probs.append(chunk["log_probs"].to(self.device))
+                        all_advantages.append(chunk["advantages"].to(self.device))
+                        all_returns.append(chunk["returns"].to(self.device))
+                        all_old_values.append(chunk["values"].to(self.device))
+
+                    # Concatenate across all chunks in this minibatch
+                    new_log_prob = torch.cat([x.squeeze(-1) for x in all_new_log_probs])
+                    entropy = torch.cat([x.squeeze(-1) for x in all_entropies])
+                    new_value = torch.cat([x.squeeze(-1) for x in all_new_values])
+                    b_log_probs = torch.cat(all_old_log_probs)
+                    b_advantages = torch.cat(all_advantages)
+                    b_returns = torch.cat(all_returns)
+
+                    # Normalize advantages
+                    b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
+
+                    # Standard PPO loss (identical to non-sequence path)
+                    log_ratio = new_log_prob - b_log_probs
+                    ratio = torch.exp(log_ratio)
+
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1) - log_ratio).mean().item()
+                        clip_frac = ((torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item())
+
+                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+                        kl_exceeded = True
+                        break
+
+                    surr1 = ratio * b_advantages
+                    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * b_advantages
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    value_loss = 0.5 * ((new_value - b_returns) ** 2).mean()
+                    entropy_loss = entropy.mean()
+
+                    loss = policy_loss + cfg.value_coeff * value_loss - cfg.entropy_coeff * entropy_loss
+
+                    self.optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
+                    self.optimizer.step()
+
+                    total_policy_loss += policy_loss.item()
+                    total_value_loss += value_loss.item()
+                    total_entropy += entropy_loss.item()
+                    total_approx_kl += approx_kl
+                    total_clip_frac += clip_frac
+                    num_updates += 1
+        else:
+            # --- Standard shuffled minibatch path (non-LSTM) ---
+            for _epoch in range(cfg.update_epochs):
+                if kl_exceeded:
+                    break
+                batches = buffer.get_batches(cfg.num_minibatches)
+
+                for batch in batches:
+                    b_obs = batch["obs"].to(self.device)
+                    b_actions = batch["actions"].to(self.device)
+                    b_log_probs = batch["log_probs"].to(self.device)
+                    b_advantages = batch["advantages"].to(self.device)
+                    b_returns = batch["returns"].to(self.device)
+                    b_values = batch["values"].to(self.device)
+
+                    # Normalize advantages per-minibatch (SB3/CleanRL pattern)
+                    b_advantages = (b_advantages - b_advantages.mean()) / (
+                        b_advantages.std() + 1e-8
                     )
 
-                # KL early stopping: if policy changed too much, stop updates
-                if cfg.target_kl is not None and approx_kl > cfg.target_kl:
-                    kl_exceeded = True
-                    break
+                    # Get current policy's log_prob of the stored actions
+                    _, new_log_prob, entropy, new_value, _ = (
+                        self.network.get_action_and_value(b_obs, action=b_actions)
+                    )
 
-                # Clipped surrogate loss
-                surr1 = ratio * b_advantages
-                surr2 = (
-                    torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
-                    * b_advantages
-                )
-                policy_loss = -torch.min(surr1, surr2).mean()
+                    # PPO clipped surrogate objective
+                    log_ratio = new_log_prob - b_log_probs
+                    ratio = torch.exp(log_ratio)
 
-                # Value loss (simple MSE — value clipping with policy clip_eps
-                # is too tight for environments with large value ranges)
-                new_value = new_value.squeeze(-1)
-                value_loss = 0.5 * ((new_value - b_returns) ** 2).mean()
+                    # Approximate KL divergence for monitoring + early stopping
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1) - log_ratio).mean().item()
+                        clip_frac = (
+                            (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                        )
 
-                # Entropy bonus (encourages exploration)
-                entropy_loss = entropy.mean()
+                    # KL early stopping: if policy changed too much, stop updates
+                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+                        kl_exceeded = True
+                        break
 
-                # Total loss
-                loss = (
-                    policy_loss
-                    + cfg.value_coeff * value_loss
-                    - cfg.entropy_coeff * entropy_loss
-                )
+                    # Clipped surrogate loss
+                    surr1 = ratio * b_advantages
+                    surr2 = (
+                        torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
+                        * b_advantages
+                    )
+                    policy_loss = -torch.min(surr1, surr2).mean()
 
-                # Gradient update
-                self.optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
-                self.optimizer.step()
+                    # Value loss (simple MSE — value clipping with policy clip_eps
+                    # is too tight for environments with large value ranges)
+                    new_value = new_value.squeeze(-1)
+                    value_loss = 0.5 * ((new_value - b_returns) ** 2).mean()
 
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
-                total_entropy += entropy_loss.item()
-                total_approx_kl += approx_kl
-                total_clip_frac += clip_frac
-                num_updates += 1
+                    # Entropy bonus (encourages exploration)
+                    entropy_loss = entropy.mean()
+
+                    # Total loss
+                    loss = (
+                        policy_loss
+                        + cfg.value_coeff * value_loss
+                        - cfg.entropy_coeff * entropy_loss
+                    )
+
+                    # Gradient update
+                    self.optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
+                    self.optimizer.step()
+
+                    total_policy_loss += policy_loss.item()
+                    total_value_loss += value_loss.item()
+                    total_entropy += entropy_loss.item()
+                    total_approx_kl += approx_kl
+                    total_clip_frac += clip_frac
+                    num_updates += 1
 
         num_updates = max(num_updates, 1)
         return {

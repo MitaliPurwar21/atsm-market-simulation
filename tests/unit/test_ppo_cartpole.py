@@ -243,3 +243,122 @@ class TestTransformerShapes:
         assert not torch.allclose(
             logits1, logits2, atol=1e-5
         ), "Swapping assets produced identical outputs"
+
+
+# ===========================================================================
+# LSTM-aware PPO: Sequence buffer and truncated BPTT tests
+# ===========================================================================
+
+
+class TestLSTMSequencePPO:
+    """Tests for LSTM-aware PPO with truncated BPTT."""
+
+    def test_rollout_buffer_lstm_storage(self) -> None:
+        """Buffer stores and retrieves LSTM states correctly."""
+        buf = RolloutBuffer(
+            buffer_size=32, obs_dim=769, action_dim=6, lstm_hidden_dim=128,
+        )
+        assert buf.lstm_hidden_dim == 128
+        assert buf.lstm_h.shape == (32, 128)
+        assert buf.lstm_c.shape == (32, 128)
+
+        # Add transitions with LSTM states
+        for i in range(32):
+            h = np.full(128, float(i), dtype=np.float32)
+            c = np.full(128, float(i) + 0.5, dtype=np.float32)
+            buf.add(
+                obs=np.zeros(769, dtype=np.float64),
+                action=np.ones(6, dtype=np.float64) / 6,
+                log_prob=-1.0,
+                reward=0.01,
+                terminated=False,
+                value=0.5,
+                lstm_state=(h, c),
+            )
+
+        assert buf.ptr == 32
+        # Verify stored states
+        assert buf.lstm_h[0, 0] == 0.0
+        assert buf.lstm_h[31, 0] == 31.0
+        assert buf.lstm_c[0, 0] == 0.5
+
+    def test_get_sequence_batches_shapes(self) -> None:
+        """Sequence batches have correct shapes and chunk structure."""
+        buf = RolloutBuffer(
+            buffer_size=64, obs_dim=10, action_dim=2, lstm_hidden_dim=8,
+        )
+        for i in range(64):
+            buf.add(
+                obs=np.random.randn(10).astype(np.float64),
+                action=np.random.randn(2).astype(np.float64),
+                log_prob=-0.5,
+                reward=0.1,
+                terminated=False,
+                value=1.0,
+                lstm_state=(
+                    np.random.randn(8).astype(np.float32),
+                    np.random.randn(8).astype(np.float32),
+                ),
+            )
+        buf.compute_gae(last_value=1.0, last_terminated=False)
+
+        seq_len = 16
+        num_minibatches = 2
+        batches = buf.get_sequence_batches(seq_len, num_minibatches)
+
+        # 64 steps / 16 seq_len = 4 chunks, split into 2 minibatches
+        assert len(batches) >= 2
+        total_chunks = sum(len(mb) for mb in batches)
+        assert total_chunks == 4
+
+        # Check chunk shapes
+        chunk = batches[0][0]
+        assert chunk["obs"].shape == (seq_len, 10)
+        assert chunk["actions"].shape == (seq_len, 2)
+        assert chunk["log_probs"].shape == (seq_len,)
+        assert chunk["lstm_h_init"].shape == (8,)
+        assert chunk["lstm_c_init"].shape == (8,)
+
+    def test_sequence_ppo_update_runs(self) -> None:
+        """PPO update with sequence path completes without error."""
+        model = AssetTemporalTransformer(
+            num_assets=5, d_model=32, n_layers=1,
+            n_heads=2, lstm_hidden=16, dropout=0.0,
+        )
+        config = PPOConfig(
+            lr=1e-3, seq_len=8, update_epochs=2,
+            num_minibatches=2, rollout_length=32,
+        )
+        agent = PPOAgent(model, config)
+
+        buf = RolloutBuffer(
+            buffer_size=32, obs_dim=769, action_dim=6, lstm_hidden_dim=16,
+        )
+
+        # Fill buffer with real forward passes
+        lstm_state = model.init_lstm_state(batch_size=1)
+        for _ in range(32):
+            obs = torch.randn(1, 769)
+            with torch.no_grad():
+                action, log_prob, _, value, lstm_state = (
+                    model.get_action_and_value(obs, lstm_state)
+                )
+            h_np = lstm_state[0].squeeze(0).numpy()
+            c_np = lstm_state[1].squeeze(0).numpy()
+            buf.add(
+                obs=obs.squeeze(0).numpy(),
+                action=action.squeeze(0).numpy(),
+                log_prob=log_prob.item(),
+                reward=0.01,
+                terminated=False,
+                value=value.item(),
+                lstm_state=(h_np, c_np),
+            )
+
+        buf.compute_gae(last_value=0.5, last_terminated=False)
+        metrics = agent.update(buf)
+
+        assert np.isfinite(metrics["policy_loss"])
+        assert np.isfinite(metrics["value_loss"])
+        assert np.isfinite(metrics["entropy"])
+        assert metrics["policy_loss"] != 0.0  # should have actual gradients

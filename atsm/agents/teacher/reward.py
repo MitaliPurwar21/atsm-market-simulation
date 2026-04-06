@@ -94,13 +94,35 @@ class TeacherRewardCalculator:
         entropy_coeff: Current entropy coefficient (may be doubled on collapse).
     """
 
-    def __init__(self, burn_in_iterations: int = 50) -> None:
+    def __init__(
+        self,
+        burn_in_iterations: int = 50,
+        improvement_weight: float | None = None,
+        difficulty_weight: float | None = None,
+        diversity_weight: float | None = None,
+        zpd_target_base: float | None = None,
+        zpd_target_slope: float | None = None,
+        zpd_sigma: float | None = None,
+        entropy_coeff: float | None = None,
+    ) -> None:
         """Initialize the reward calculator.
 
         Args:
             burn_in_iterations: Number of iterations before teacher backprop.
+            improvement_weight: Weight for improvement component. Falls back to constants.py.
+            difficulty_weight: Weight for difficulty component. Falls back to constants.py.
+            diversity_weight: Weight for diversity component. Falls back to constants.py.
+            zpd_target_base: Base target Sharpe for difficulty. Falls back to constants.py.
+            zpd_target_slope: Slope for target annealing. Falls back to constants.py.
+            zpd_sigma: Gaussian sigma for difficulty. Falls back to constants.py.
         """
         self._burn_in_iterations = burn_in_iterations
+        self._improvement_weight = improvement_weight if improvement_weight is not None else ZPD_IMPROVEMENT_WEIGHT
+        self._difficulty_weight = difficulty_weight if difficulty_weight is not None else ZPD_DIFFICULTY_WEIGHT
+        self._diversity_weight = diversity_weight if diversity_weight is not None else ZPD_DIVERSITY_WEIGHT
+        self._zpd_target_base = zpd_target_base if zpd_target_base is not None else ZPD_TARGET_BASE
+        self._zpd_target_slope = zpd_target_slope if zpd_target_slope is not None else ZPD_TARGET_SLOPE
+        self._zpd_sigma = zpd_sigma if zpd_sigma is not None else ZPD_SIGMA
         self._iteration: int = 0
         self.burn_in_complete: bool = False
 
@@ -119,7 +141,7 @@ class TeacherRewardCalculator:
 
         # Collapse detection
         self._low_entropy_count: int = 0
-        self.entropy_coeff: float = 0.05  # initial value from master plan
+        self.entropy_coeff: float = entropy_coeff if entropy_coeff is not None else 0.05
 
     def compute(
         self,
@@ -163,9 +185,9 @@ class TeacherRewardCalculator:
         # target = 0.3 + 0.3 * training_progress
         # difficulty = exp(-(sharpe - target)^2 / (2 * sigma^2))
         # Source: PLAN Part 6, lines 568-574
-        target = ZPD_TARGET_BASE + ZPD_TARGET_SLOPE * training_progress
+        target = self._zpd_target_base + self._zpd_target_slope * training_progress
         raw_difficulty = math.exp(
-            -((student_episode_sharpe - target) ** 2) / (2 * ZPD_SIGMA**2)
+            -((student_episode_sharpe - target) ** 2) / (2 * self._zpd_sigma**2)
         )
 
         # --- Component 3: Diversity Signal ---
@@ -187,9 +209,9 @@ class TeacherRewardCalculator:
         # --- Combined reward ---
         # Source: PLAN Part 6, line 597
         reward = (
-            ZPD_IMPROVEMENT_WEIGHT * norm_improvement
-            + ZPD_DIFFICULTY_WEIGHT * norm_difficulty
-            + ZPD_DIVERSITY_WEIGHT * norm_diversity
+            self._improvement_weight * norm_improvement
+            + self._difficulty_weight * norm_difficulty
+            + self._diversity_weight * norm_diversity
         )
 
         # --- Burn-in guard ---

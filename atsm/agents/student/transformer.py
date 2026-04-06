@@ -159,13 +159,17 @@ class AssetTemporalTransformer(nn.Module):
         # Source: PLAN Part 5, lines 404-408
         self.lstm = nn.LSTMCell(d_model, lstm_hidden)
 
-        # Policy head: Linear(128, 256) -> GELU -> Linear(256, 6) -> Softmax
+        # Policy head: Linear(lstm_hidden, 256) -> GELU -> Linear(256, action_dim)
         # Source: PLAN Part 5, lines 411-412
         self.policy_head = nn.Sequential(
             nn.Linear(lstm_hidden, 256),
             nn.GELU(),
             nn.Linear(256, action_dim),
         )
+
+        # Initialize policy head bias so initial Dirichlet alpha ≈ 4.0
+        # (softplus(3.0) + 1.0 ≈ 4.05), giving per-component std ≈ 0.074
+        nn.init.constant_(self.policy_head[-1].bias, 3.0)
 
         # Value head: Linear(128, 256) -> GELU -> Linear(256, 1)
         # Source: PLAN Part 5, lines 413-414
@@ -266,28 +270,27 @@ class AssetTemporalTransformer(nn.Module):
         """
         policy_logits, value, new_lstm_state = self.forward(obs, lstm_state)
 
-        # Softmax policy distribution over portfolio weights
-        # Using Categorical on logits — each "action" is a discrete choice
-        # But portfolio weights are continuous — we use Dirichlet-like softmax
-        # The action is the softmax output itself (continuous weights)
-        weights = F.softmax(policy_logits, dim=-1)
-
-        # For log_prob computation, treat as categorical over discretized actions
-        # or compute log of the softmax probabilities directly
-        log_weights = F.log_softmax(policy_logits, dim=-1)
+        # Dirichlet distribution for portfolio weights (lives on the simplex)
+        # softplus ensures positivity; +1.0 guarantees alpha >= 1 (no corner
+        # singularities). softplus is linear for large logits — no exp blow-up
+        # over 1M+ steps. Initial alpha ≈ 4.0 (via bias init) gives moderate
+        # exploration (std ≈ 0.074 per component).
+        # Source: PLAN Section 4.7; Xue & Ye (2025) use identical parameterization
+        concentration = F.softplus(policy_logits) + 1.0
+        dirichlet = torch.distributions.Dirichlet(concentration)
 
         if action is None:
-            # Sample: add Gumbel noise for exploration, then softmax
-            noise = -torch.log(-torch.log(torch.rand_like(policy_logits) + 1e-8) + 1e-8)
-            noisy_logits = policy_logits + noise * 0.1  # temperature-scaled exploration
-            action = F.softmax(noisy_logits, dim=-1)
+            action = dirichlet.sample()
 
-        # Log probability: sum of log(softmax) weighted by action
-        # This is the log probability of the action under the policy
-        log_prob = (log_weights * action).sum(dim=-1)
+        # Clamp and renormalize to stay on the simplex for log_prob.
+        # Use safe_action as the returned action so buffer and log_prob
+        # are computed on the same value — no mismatch during PPO updates.
+        action = action.clamp(1e-6, 1.0 - 1e-6)
+        action = action / action.sum(dim=-1, keepdim=True)
+        log_prob = dirichlet.log_prob(action)
 
-        # Entropy of the softmax distribution
-        entropy = -(weights * log_weights).sum(dim=-1)
+        # Entropy of the Dirichlet distribution
+        entropy = dirichlet.entropy()
 
         return action, log_prob, entropy, value, new_lstm_state
 

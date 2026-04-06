@@ -45,15 +45,30 @@ class RewardCalculator:
         prev_weights: Portfolio weights from previous step.
     """
 
-    def __init__(self, num_assets: int = 5) -> None:
+    def __init__(
+        self,
+        num_assets: int = 5,
+        dsr_eta: float | None = None,
+        turnover_penalty: float | None = None,
+        drawdown_penalty: float | None = None,
+        drawdown_threshold: float | None = None,
+    ) -> None:
         """Initialize the reward calculator.
 
         Args:
             num_assets: Number of assets (excluding cash). Total weights
                 dimension is num_assets + 1.
+            dsr_eta: EMA smoothing for DSR. Falls back to constants.py.
+            turnover_penalty: Turnover penalty lambda. Falls back to constants.py.
+            drawdown_penalty: Drawdown penalty lambda. Falls back to constants.py.
+            drawdown_threshold: Drawdown threshold. Falls back to constants.py.
         """
         self._num_assets = num_assets
         self._action_dim = num_assets + 1
+        self._dsr_eta = dsr_eta if dsr_eta is not None else DSR_ETA
+        self._turnover_penalty = turnover_penalty if turnover_penalty is not None else TURNOVER_PENALTY_LAMBDA
+        self._drawdown_penalty = drawdown_penalty if drawdown_penalty is not None else DRAWDOWN_PENALTY_LAMBDA
+        self._drawdown_threshold = drawdown_threshold if drawdown_threshold is not None else DRAWDOWN_THRESHOLD
         self.reset(initial_value=1_000_000.0)
 
     def reset(self, initial_value: float) -> None:
@@ -106,8 +121,8 @@ class RewardCalculator:
         # Total reward
         reward = (
             dsr
-            - TURNOVER_PENALTY_LAMBDA * turnover
-            - DRAWDOWN_PENALTY_LAMBDA * drawdown_penalty
+            - self._turnover_penalty * turnover
+            - self._drawdown_penalty * drawdown_penalty
         )
 
         # Update state for next step
@@ -147,8 +162,8 @@ class RewardCalculator:
         B_prev = self.dsr_B
 
         # Update EMAs
-        self.dsr_A = A_prev + DSR_ETA * (R_t - A_prev)
-        self.dsr_B = B_prev + DSR_ETA * (R_t**2 - B_prev)
+        self.dsr_A = A_prev + self._dsr_eta * (R_t - A_prev)
+        self.dsr_B = B_prev + self._dsr_eta * (R_t**2 - B_prev)
 
         # Compute DSR using PREVIOUS EMA values
         denominator = B_prev - A_prev**2
@@ -179,5 +194,5 @@ class RewardCalculator:
             return 0.0
 
         drawdown = (self.peak_value - portfolio_value) / self.peak_value
-        excess = max(0.0, drawdown - DRAWDOWN_THRESHOLD)
+        excess = max(0.0, drawdown - self._drawdown_threshold)
         return excess**2

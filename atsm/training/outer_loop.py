@@ -29,6 +29,7 @@ from atsm.agents.teacher.config_validator import (
     get_easy_config,
     validate_teacher_config,
 )
+from atsm.agents.teacher.bo_teacher import BOTeacher
 from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
 from atsm.agents.teacher.reward import TeacherRewardCalculator
 from atsm.core.constants import (
@@ -36,7 +37,10 @@ from atsm.core.constants import (
     BLEND_INITIAL_RATIO,
     WARMUP_SHARPE_THRESHOLD,
 )
-from atsm.core.types import MarketConfig, PPOConfig, TeacherObservation
+from atsm.core.types import (
+    AgentType, MarketConfig, PPOConfig, Shock, StudentConfig,
+    TeacherConfig, TeacherObservation,
+)
 from atsm.envs.market_env import MultiAssetMarketEnv
 from atsm.training.ppo import PPOAgent, RolloutBuffer
 
@@ -46,18 +50,30 @@ logger = logging.getLogger(__name__)
 def train_outer_loop(
     student_network: Any,
     teacher_network: PPOTeacherNetwork | None = None,
+    bo_teacher: BOTeacher | None = None,
     base_config: MarketConfig | None = None,
     student_ppo_config: PPOConfig | None = None,
     teacher_ppo_config: PPOConfig | None = None,
     outer_iterations: int = 5000,
     device: torch.device | None = None,
     seed: int = 42,
+    student_config: StudentConfig | None = None,
+    teacher_config: TeacherConfig | None = None,
+    trained_zoo_networks: dict | None = None,
 ) -> dict[str, list[float]]:
     """Run the teacher-student co-training outer loop.
 
     Args:
         student_network: Student network (AssetTemporalTransformer).
         teacher_network: PPO teacher network. If None, uses random config.
+        bo_teacher: Bayesian Optimization teacher. If provided, uses BO
+            suggest/observe API instead of PPO for teacher updates.
+        student_config: Student config for reward shaping params. If None,
+            falls back to constants.py defaults.
+        teacher_config: Teacher config for ZPD and warmup params. If None,
+            falls back to constants.py defaults.
+        trained_zoo_networks: Optional dict mapping AgentType to trained
+            ZooRLNetwork. Passed to MultiAssetMarketEnv for RL zoo agents.
         base_config: Base market config for defaults.
         student_ppo_config: PPO config for student updates.
         teacher_ppo_config: PPO config for teacher updates.
@@ -76,9 +92,9 @@ def train_outer_loop(
         student_ppo_config = PPOConfig()
     if teacher_ppo_config is None:
         teacher_ppo_config = PPOConfig(
-            lr=3e-4,
+            lr=teacher_config.lr if teacher_config is not None else 3e-4,
             clip_eps=0.2,
-            entropy_coeff=0.05,
+            entropy_coeff=teacher_config.entropy_coeff if teacher_config is not None else 0.05,
             update_epochs=10,
             rollout_length=64,
         )
@@ -93,8 +109,20 @@ def train_outer_loop(
         else None
     )
 
-    # Reward calculators
-    teacher_reward_calc = TeacherRewardCalculator()
+    # Reward calculators — use config values if provided, else constants.py defaults
+    teacher_reward_kwargs: dict[str, Any] = {}
+    if teacher_config is not None:
+        teacher_reward_kwargs.update(
+            improvement_weight=teacher_config.improvement_weight,
+            difficulty_weight=teacher_config.difficulty_weight,
+            diversity_weight=teacher_config.diversity_weight,
+            zpd_target_base=teacher_config.zpd_target_base,
+            zpd_target_slope=teacher_config.zpd_target_slope,
+            zpd_sigma=teacher_config.zpd_sigma,
+            burn_in_iterations=teacher_config.burn_in_iterations,
+            entropy_coeff=teacher_config.entropy_coeff,
+        )
+    teacher_reward_calc = TeacherRewardCalculator(**teacher_reward_kwargs)
 
     # Teacher rollout buffer (collects teacher experiences for PPO update)
     teacher_buffer: RolloutBuffer | None = None
@@ -109,11 +137,26 @@ def train_outer_loop(
     warmup_complete = False
     blend_ratio = BLEND_INITIAL_RATIO
     student_sharpe_history: list[float] = []
+    student_sortino_history: list[float] = []
+    student_drawdown_history: list[float] = []
+    student_winrate_history: list[float] = []
+    student_return_history: list[float] = []
+    student_volatility_history: list[float] = []
+    config_vector_history: list[NDArray[np.float64]] = []
+
+    # Per-regime tracking (3 regimes x running stats)
+    regime_sharpes: dict[int, list[float]] = {0: [], 1: [], 2: []}
+
+    # Per-agent-type difficulty tracking (6 agent types)
+    # Tracks student Sharpe in episodes dominated by each agent type
+    agent_type_sharpes: dict[int, list[float]] = {i: [] for i in range(6)}
 
     # History
     history: dict[str, list[float]] = {
         "student_sharpe": [],
         "student_return": [],
+        "student_sortino": [],
+        "student_drawdown": [],
         "teacher_reward": [],
         "blend_ratio": [],
         "warmup_complete": [],
@@ -124,9 +167,34 @@ def train_outer_loop(
     for iteration in range(outer_iterations):
         training_progress = iteration / max(outer_iterations, 1)
 
-        # --- Step 1: Build teacher observation ---
+        # --- Step 1: Build teacher observation (all 200 dims) ---
+        # Per-regime performance: mean, min, max Sharpe for each regime
+        per_regime_perf = np.zeros(9, dtype=np.float64)
+        for r in range(3):
+            rs = regime_sharpes[r]
+            if rs:
+                per_regime_perf[r * 3] = float(np.mean(rs[-50:]))
+                per_regime_perf[r * 3 + 1] = float(np.min(rs[-50:]))
+                per_regime_perf[r * 3 + 2] = float(np.max(rs[-50:]))
+
+        # Per-agent-type difficulty: mean Sharpe vs each agent type
+        per_agent_diff = np.zeros(6, dtype=np.float64)
+        for at_idx in range(6):
+            at_sharpes = agent_type_sharpes[at_idx]
+            if at_sharpes:
+                per_agent_diff[at_idx] = float(np.mean(at_sharpes[-50:]))
+
         teacher_obs = _build_teacher_observation(
-            student_sharpe_history, training_progress
+            sharpe_history=student_sharpe_history,
+            training_progress=training_progress,
+            sortino_history=student_sortino_history,
+            drawdown_history=student_drawdown_history,
+            winrate_history=student_winrate_history,
+            return_history=student_return_history,
+            volatility_history=student_volatility_history,
+            per_regime_performance=per_regime_perf,
+            per_agent_difficulty=per_agent_diff,
+            config_history=config_vector_history,
         )
         teacher_obs_flat = teacher_obs.flatten()
 
@@ -173,6 +241,23 @@ def train_outer_loop(
                     blend_ratio,
                 )
                 blend_ratio = min(blend_ratio + BLEND_INCREMENT, 1.0)
+        elif bo_teacher is not None:
+            # Phase 2/3: BO teacher suggests config via GP/EI
+            teacher_discrete, teacher_continuous = bo_teacher.suggest()
+            market_config, agent_configs, config_vector = validate_teacher_config(
+                teacher_discrete, teacher_continuous, base_config
+            )
+
+            # Blend with easy config during Phase 2
+            if blend_ratio < 1.0:
+                market_config, agent_configs = _blend_configs(
+                    market_config,
+                    agent_configs,
+                    easy_config,
+                    easy_agents,
+                    blend_ratio,
+                )
+                blend_ratio = min(blend_ratio + BLEND_INCREMENT, 1.0)
         else:
             # Random teacher (baseline)
             rng = np.random.default_rng(seed + iteration)
@@ -190,17 +275,43 @@ def train_outer_loop(
             config=market_config,
             agent_configs=agent_configs,
             seed=seed + iteration,
+            trained_zoo_networks=trained_zoo_networks,
         )
 
-        episode_return, episode_sharpe = _run_student_episode(
+        episode_metrics = _run_student_episode(
             env=env,
             network=student_network,
             ppo_agent=student_agent,
             ppo_config=student_ppo_config,
             device=device,
+            student_config=student_config,
         )
+        episode_return = episode_metrics["return"]
+        episode_sharpe = episode_metrics["sharpe"]
 
+        # Track all metrics for full teacher observation
         student_sharpe_history.append(episode_sharpe)
+        student_sortino_history.append(episode_metrics["sortino"])
+        student_drawdown_history.append(episode_metrics["max_drawdown"])
+        student_winrate_history.append(episode_metrics.get("win_rate", float(episode_metrics["return"] > 0)))
+        student_return_history.append(episode_metrics["return"])
+        student_volatility_history.append(episode_metrics["volatility"])
+        config_vector_history.append(config_vector)
+
+        # Track per-regime performance
+        # Use actual env regime (from market config), not teacher_discrete
+        # which is all-zeros during warmup
+        regime_idx_val = int(market_config.regime.initial)
+
+        # Track per-agent-type difficulty: which agent type dominates this config?
+        # Use the agent type with highest count as the "dominant" type
+        if agent_configs:
+            dominant_type = max(agent_configs, key=lambda ac: ac.count)
+            type_idx = list(AgentType).index(dominant_type.agent_type)
+            if 0 <= type_idx < 6:
+                agent_type_sharpes[type_idx].append(episode_sharpe)
+        if 0 <= regime_idx_val <= 2:
+            regime_sharpes[regime_idx_val].append(episode_sharpe)
 
         # --- Step 4: Compute teacher reward ---
         curriculum_entropy = None
@@ -216,6 +327,15 @@ def train_outer_loop(
             training_progress=training_progress,
             curriculum_entropy=curriculum_entropy,
         )
+
+        # Propagate entropy collapse detection to PPO config
+        if teacher_ppo_config.entropy_coeff != teacher_reward_calc.entropy_coeff:
+            logger.info(
+                "Updating teacher entropy_coeff: %.4f -> %.4f",
+                teacher_ppo_config.entropy_coeff,
+                teacher_reward_calc.entropy_coeff,
+            )
+            teacher_ppo_config.entropy_coeff = teacher_reward_calc.entropy_coeff
 
         # --- Step 4b: Store teacher experience and update ---
         if teacher_buffer is not None and teacher_agent is not None and warmup_complete:
@@ -251,10 +371,18 @@ def train_outer_loop(
                     teacher_agent.update(teacher_buffer)
                 teacher_buffer.reset()
 
+        # --- Step 4c: Feed observation to BO teacher ---
+        if bo_teacher is not None and warmup_complete:
+            bo_teacher.observe(config_vector, teacher_reward)
+
         # --- Step 5: Check warmup transition ---
+        _warmup_threshold = (
+            teacher_config.warmup_sharpe_threshold if teacher_config is not None
+            else WARMUP_SHARPE_THRESHOLD
+        )
         if not warmup_complete and len(student_sharpe_history) >= 20:
             rolling_sharpe = float(np.mean(student_sharpe_history[-20:]))
-            if rolling_sharpe > WARMUP_SHARPE_THRESHOLD:
+            if rolling_sharpe > _warmup_threshold:
                 warmup_complete = True
                 logger.info(
                     "Warmup complete at iteration %d (rolling Sharpe=%.3f)",
@@ -265,6 +393,8 @@ def train_outer_loop(
         # --- Log ---
         history["student_sharpe"].append(episode_sharpe)
         history["student_return"].append(episode_return)
+        history["student_sortino"].append(episode_metrics["sortino"])
+        history["student_drawdown"].append(episode_metrics["max_drawdown"])
         history["teacher_reward"].append(teacher_reward)
         history["blend_ratio"].append(blend_ratio)
         history["warmup_complete"].append(float(warmup_complete))
@@ -289,25 +419,71 @@ def train_outer_loop(
 def _build_teacher_observation(
     sharpe_history: list[float],
     training_progress: float,
+    sortino_history: list[float] | None = None,
+    drawdown_history: list[float] | None = None,
+    winrate_history: list[float] | None = None,
+    return_history: list[float] | None = None,
+    volatility_history: list[float] | None = None,
+    per_regime_performance: NDArray[np.float64] | None = None,
+    per_agent_difficulty: NDArray[np.float64] | None = None,
+    config_history: list[NDArray[np.float64]] | None = None,
 ) -> TeacherObservation:
-    """Build the 200-dim teacher observation from student history.
+    """Build the full 200-dim teacher observation from student history.
+
+    Populates ALL fields of TeacherObservation so the teacher can learn
+    meaningful curriculum policies based on the student's multi-metric
+    performance profile.
 
     Args:
         sharpe_history: All student episode Sharpe ratios.
         training_progress: Fraction of training complete.
+        sortino_history: All student episode Sortino ratios.
+        drawdown_history: All student episode max drawdowns.
+        winrate_history: All student episode win indicators (0/1).
+        return_history: All student episode average returns.
+        volatility_history: All student episode return volatilities.
+        per_regime_performance: 9-dim (3 regimes x {mean, min, max} Sharpe).
+        per_agent_difficulty: 6-dim (Sharpe vs each agent type).
+        config_history: Recent config vectors for curriculum embedding.
 
     Returns:
-        TeacherObservation with fields populated from history.
+        Fully populated TeacherObservation.
     """
     obs = TeacherObservation()
     obs.training_progress = training_progress
 
-    if len(sharpe_history) >= 20:
-        recent = sharpe_history[-20:]
-        obs.student_sharpe_history[:] = recent
-    elif sharpe_history:
-        n = len(sharpe_history)
-        obs.student_sharpe_history[-n:] = sharpe_history
+    def _fill_history(target: NDArray, source: list[float] | None) -> None:
+        if source is None or len(source) == 0:
+            return
+        recent = source[-20:]
+        n = len(recent)
+        target[-n:] = recent
+
+    _fill_history(obs.student_sharpe_history, sharpe_history)
+    _fill_history(obs.student_sortino_history, sortino_history)
+    _fill_history(obs.student_drawdown_history, drawdown_history)
+    _fill_history(obs.student_winrate_history, winrate_history)
+    _fill_history(obs.student_return_history, return_history)
+    _fill_history(obs.student_volatility_history, volatility_history)
+
+    if per_regime_performance is not None and len(per_regime_performance) == 9:
+        obs.per_regime_performance[:] = per_regime_performance
+
+    if per_agent_difficulty is not None and len(per_agent_difficulty) == 6:
+        obs.per_agent_difficulty[:] = per_agent_difficulty
+
+    # Curriculum embedding: simple PCA-like compression of recent configs
+    if config_history and len(config_history) >= 2:
+        config_matrix = np.array(config_history[-20:])
+        # Flatten statistics of recent configs into 64-dim embedding
+        mean_cfg = config_matrix.mean(axis=0)
+        std_cfg = config_matrix.std(axis=0)
+        combined = np.concatenate([mean_cfg, std_cfg])
+        # Truncate or pad to 64 dims
+        if len(combined) >= 64:
+            obs.curriculum_embedding[:] = combined[:64]
+        else:
+            obs.curriculum_embedding[:len(combined)] = combined
 
     return obs
 
@@ -318,7 +494,8 @@ def _run_student_episode(
     ppo_agent: PPOAgent,
     ppo_config: PPOConfig,
     device: torch.device,
-) -> tuple[float, float]:
+    student_config: StudentConfig | None = None,
+) -> dict[str, float]:
     """Run one full student episode and perform PPO update.
 
     Args:
@@ -327,13 +504,20 @@ def _run_student_episode(
         ppo_agent: PPO agent for student updates.
         ppo_config: PPO configuration.
         device: Torch device.
+        student_config: Student config for reward shaping overrides.
 
     Returns:
-        Tuple of (episode_return, episode_sharpe).
+        Dict with keys: return, sharpe, sortino, max_drawdown, volatility, win_rate.
     """
     obs_np, info = env.reset()
     lstm_state = network.init_lstm_state(batch_size=1, device=device)
-    reward_calc = RewardCalculator(num_assets=env.config.num_assets)
+    reward_calc = RewardCalculator(
+        num_assets=env.config.num_assets,
+        dsr_eta=student_config.dsr_eta if student_config is not None else None,
+        turnover_penalty=student_config.turnover_penalty if student_config is not None else None,
+        drawdown_penalty=student_config.drawdown_penalty if student_config is not None else None,
+        drawdown_threshold=student_config.drawdown_threshold if student_config is not None else None,
+    )
     reward_calc.reset(initial_value=info["portfolio_value"])
 
     obs_shape = env.observation_space.shape
@@ -341,7 +525,8 @@ def _run_student_episode(
     assert obs_shape is not None and act_shape is not None
     obs_dim = obs_shape[0]
     action_dim = act_shape[0]
-    buffer = RolloutBuffer(env.config.episode_length, obs_dim, action_dim)
+    lstm_hidden = getattr(network, 'lstm_hidden', 0)
+    buffer = RolloutBuffer(env.config.episode_length, obs_dim, action_dim, lstm_hidden_dim=lstm_hidden)
 
     episode_return = 0.0
     step_returns: list[float] = []
@@ -352,6 +537,14 @@ def _run_student_episode(
             0
         )
 
+        # Capture LSTM state for buffer (before forward pass updates it)
+        if lstm_state is not None and hasattr(buffer, 'lstm_hidden_dim') and buffer.lstm_hidden_dim > 0:
+            lstm_h_np = lstm_state[0].detach().cpu().numpy().squeeze(0)
+            lstm_c_np = lstm_state[1].detach().cpu().numpy().squeeze(0)
+        else:
+            lstm_h_np = None
+            lstm_c_np = None
+
         with torch.no_grad():
             action, log_prob, _, value, new_lstm_state = network.get_action_and_value(
                 obs_tensor, lstm_state
@@ -360,6 +553,9 @@ def _run_student_episode(
         action_np = action.cpu().numpy().squeeze(0)
         next_obs, _env_reward, terminated, truncated, info = env.step(action_np)
 
+        # Capture prev_value BEFORE compute() overwrites it
+        prev_value = reward_calc.prev_value
+
         reward, _ = reward_calc.compute(
             portfolio_value=info["portfolio_value"],
             current_weights=action_np,
@@ -367,10 +563,8 @@ def _run_student_episode(
 
         episode_return += reward
 
-        if reward_calc.prev_value > 0:
-            step_ret = (
-                info["portfolio_value"] - reward_calc.prev_value
-            ) / reward_calc.prev_value
+        if prev_value > 0:
+            step_ret = (info["portfolio_value"] - prev_value) / prev_value
         else:
             step_ret = 0.0
         step_returns.append(step_ret)
@@ -382,6 +576,7 @@ def _run_student_episode(
             reward=reward,
             terminated=terminated,
             value=value.item(),
+            lstm_state=(lstm_h_np, lstm_c_np) if lstm_h_np is not None else None,
         )
 
         lstm_state = new_lstm_state
@@ -410,16 +605,48 @@ def _run_student_episode(
     )
     ppo_agent.update(buffer)
 
-    # Compute episode Sharpe
+    # Compute episode metrics
     if len(step_returns) > 1:
         returns_arr = np.array(step_returns)
         mean_r = float(np.mean(returns_arr))
-        std_r = float(np.std(returns_arr))
+        std_r = float(np.std(returns_arr, ddof=1))
         sharpe = mean_r / max(std_r, 1e-8) * np.sqrt(252)
+
+        # Sortino: use mean(downside^2) to avoid blowup on all-positive episodes
+        downside = np.minimum(returns_arr, 0.0)
+        downside_std = float(np.sqrt(np.mean(downside**2)))
+        if downside_std > 1e-8:
+            sortino = float(np.clip(
+                mean_r / downside_std * np.sqrt(252), -100.0, 100.0
+            ))
+        else:
+            # All positive returns — Sortino is undefined, use Sharpe as proxy
+            sortino = sharpe
+
+        # Max drawdown from cumulative returns
+        cum_returns = np.cumprod(1.0 + returns_arr)
+        running_max = np.maximum.accumulate(cum_returns)
+        drawdowns = (running_max - cum_returns) / np.where(running_max > 0, running_max, 1.0)
+        max_dd = float(np.max(drawdowns)) if len(drawdowns) > 0 else 0.0
+
+        volatility = std_r
+        # Step-level win rate: fraction of steps with positive return
+        step_win_rate = float(np.mean(returns_arr > 0))
     else:
         sharpe = 0.0
+        sortino = 0.0
+        max_dd = 0.0
+        volatility = 0.0
+        step_win_rate = 0.0
 
-    return episode_return, sharpe
+    return {
+        "return": episode_return,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "max_drawdown": max_dd,
+        "volatility": volatility,
+        "win_rate": step_win_rate,
+    }
 
 
 def _blend_configs(
@@ -457,6 +684,18 @@ def _blend_configs(
         easy_config.fee_rate * (1 - blend_ratio) + teacher_config.fee_rate * blend_ratio
     )
 
+    # Blend shocks: include teacher shocks scaled by blend_ratio
+    # At low blend, reduce shock magnitude; at high blend, use full shocks
+    blended_shocks = []
+    for shock in teacher_config.shocks:
+        blended_shocks.append(Shock(
+            timestep=shock.timestep,
+            affected_asset_ids=shock.affected_asset_ids,
+            magnitude=shock.magnitude * blend_ratio,
+            volatility_multiplier=1.0 + (shock.volatility_multiplier - 1.0) * blend_ratio,
+            duration_steps=shock.duration_steps,
+        ))
+
     blended_config = MarketConfig(
         num_assets=teacher_config.num_assets,
         episode_length=teacher_config.episode_length,
@@ -468,6 +707,7 @@ def _blend_configs(
         volatilities=blended_vols,
         correlation_matrix=teacher_config.correlation_matrix,
         regime=teacher_config.regime,
+        shocks=blended_shocks,
     )
 
     # Discrete: use teacher's agents when blend_ratio >= 0.5

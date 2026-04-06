@@ -1,0 +1,467 @@
+"""Tests for evaluation runner and statistical testing modules.
+
+Step 32 Gate: Full eval pipeline produces results table.
+Step 33 Gate: p-value and posterior tests produce correct output.
+
+Source: PLAN Part 14, Steps 32-33
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import polars as pl
+import pytest
+from numpy.typing import NDArray
+
+
+# ===========================================================================
+# Step 32: Runner — Gate: Full eval pipeline produces results table
+# ===========================================================================
+
+
+class TestSyntheticEpisode:
+    """generate_synthetic_episode produces valid data."""
+
+    def test_shapes(self) -> None:
+        """Observations and portfolio values have correct shapes."""
+        from atsm.evaluation.runner import generate_synthetic_episode
+
+        obs, values = generate_synthetic_episode(num_steps=100, seed=42)
+        assert len(obs) == 100
+        assert values.shape == (101,)  # num_steps + 1
+        assert obs[0].shape == (769,)
+
+    def test_positive_prices(self) -> None:
+        """Portfolio values stay positive under normal conditions."""
+        from atsm.evaluation.runner import generate_synthetic_episode
+
+        _, values = generate_synthetic_episode(num_steps=500, seed=42)
+        assert np.all(values > 0)
+
+    def test_reproducible(self) -> None:
+        """Same seed produces same results."""
+        from atsm.evaluation.runner import generate_synthetic_episode
+
+        obs1, val1 = generate_synthetic_episode(seed=42)
+        obs2, val2 = generate_synthetic_episode(seed=42)
+        np.testing.assert_array_equal(val1, val2)
+        np.testing.assert_array_equal(obs1[0], obs2[0])
+
+
+class TestRunBaselineEpisode:
+    """run_baseline_episode produces valid EpisodeMetrics."""
+
+    def test_produces_metrics(self) -> None:
+        """Returns EpisodeMetrics with populated fields."""
+        from atsm.core.types import EpisodeMetrics
+        from atsm.evaluation.baselines import EqualWeight
+        from atsm.evaluation.runner import (
+            generate_synthetic_episode,
+            run_baseline_episode,
+        )
+
+        obs, values = generate_synthetic_episode(num_steps=100, seed=42)
+        strategy = EqualWeight()
+        metrics = run_baseline_episode(strategy, obs, values)
+
+        assert isinstance(metrics, EpisodeMetrics)
+        assert metrics.final_portfolio_value > 0
+        assert isinstance(metrics.sharpe, float)
+        assert isinstance(metrics.max_drawdown, float)
+        assert metrics.max_drawdown >= 0.0
+
+
+class TestEvaluateAllBaselines:
+    """Full pipeline produces polars DataFrame."""
+
+    def test_returns_dataframe(self) -> None:
+        """evaluate_all_baselines returns a polars DataFrame."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash
+        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.stress import momentum_herding
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight(), AllCash()],
+            scenarios=[momentum_herding()],
+            seeds=[42],
+            num_steps=50,
+        )
+
+        assert isinstance(results, pl.DataFrame)
+        assert "baseline" in results.columns
+        assert "scenario" in results.columns
+        assert "sharpe" in results.columns
+        assert "sortino" in results.columns
+        assert "max_drawdown" in results.columns
+
+    def test_correct_row_count(self) -> None:
+        """Number of rows = baselines * (1 normal + n_scenarios) * seeds."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash, BuyAndHold
+        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.stress import flash_crash, high_fees
+
+        baselines = [EqualWeight(), AllCash(), BuyAndHold()]
+        scenarios = [flash_crash(), high_fees()]
+        seeds = [42, 123]
+
+        results = evaluate_all_baselines(
+            baselines=baselines,
+            scenarios=scenarios,
+            seeds=seeds,
+            num_steps=50,
+        )
+
+        # 3 baselines * (1 normal + 2 stress) * 2 seeds = 18
+        expected = 3 * (1 + 2) * 2
+        assert results.shape[0] == expected
+
+    def test_scenarios_present(self) -> None:
+        """Both 'normal' and stress scenario names appear."""
+        from atsm.evaluation.baselines import EqualWeight
+        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.stress import flash_crash
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight()],
+            scenarios=[flash_crash()],
+            seeds=[42],
+            num_steps=50,
+        )
+
+        scenarios = results["scenario"].unique().to_list()
+        assert "normal" in scenarios
+        assert "flash_crash" in scenarios
+
+
+class TestBuildSummaryTable:
+    """build_summary_table aggregates correctly."""
+
+    def test_summary_columns(self) -> None:
+        """Summary has expected aggregation columns."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash
+        from atsm.evaluation.runner import (
+            build_summary_table,
+            evaluate_all_baselines,
+        )
+        from atsm.evaluation.stress import high_fees
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight(), AllCash()],
+            scenarios=[high_fees()],
+            seeds=[42, 123],
+            num_steps=50,
+        )
+
+        summary = build_summary_table(results)
+        assert isinstance(summary, pl.DataFrame)
+        assert "sharpe_mean" in summary.columns
+        assert "sharpe_std" in summary.columns
+        assert "win_rate" in summary.columns
+
+    def test_fewer_rows_than_raw(self) -> None:
+        """Summary has fewer rows (grouped by baseline x scenario)."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash
+        from atsm.evaluation.runner import (
+            build_summary_table,
+            evaluate_all_baselines,
+        )
+        from atsm.evaluation.stress import high_fees
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight(), AllCash()],
+            scenarios=[high_fees()],
+            seeds=[42, 123, 456],
+            num_steps=50,
+        )
+
+        summary = build_summary_table(results)
+        # 2 baselines * 2 scenarios (normal + high_fees) = 4 rows
+        assert summary.shape[0] == 4
+        assert summary.shape[0] < results.shape[0]
+
+
+class TestBuildRobustnessTable:
+    """build_robustness_table computes robustness gap."""
+
+    def test_robustness_columns(self) -> None:
+        """Robustness table has expected columns."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash
+        from atsm.evaluation.runner import (
+            build_robustness_table,
+            evaluate_all_baselines,
+        )
+        from atsm.evaluation.stress import crisis_regime
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight(), AllCash()],
+            scenarios=[crisis_regime()],
+            seeds=[42],
+            num_steps=50,
+        )
+
+        robustness = build_robustness_table(results)
+        assert "robustness_gap" in robustness.columns
+        assert "normal_sharpe_mean" in robustness.columns
+        assert "stress_sharpe_mean" in robustness.columns
+
+
+class TestBuildHeadToHead:
+    """build_head_to_head_table filters to normal only."""
+
+    def test_head_to_head_normal_only(self) -> None:
+        """Head-to-head table only uses normal scenario data."""
+        from atsm.evaluation.baselines import EqualWeight, AllCash
+        from atsm.evaluation.runner import (
+            build_head_to_head_table,
+            evaluate_all_baselines,
+        )
+        from atsm.evaluation.stress import high_fees
+
+        results = evaluate_all_baselines(
+            baselines=[EqualWeight(), AllCash()],
+            scenarios=[high_fees()],
+            seeds=[42],
+            num_steps=50,
+        )
+
+        h2h = build_head_to_head_table(results)
+        assert h2h.shape[0] == 2  # one row per baseline
+        assert "sharpe" in h2h.columns
+
+
+# ===========================================================================
+# Step 33: Statistical — Gate: p-value and posterior tests correct
+# ===========================================================================
+
+
+class TestCohensD:
+    """Cohen's d effect size computation."""
+
+    def test_identical_groups(self) -> None:
+        """Identical groups -> d = 0."""
+        from atsm.evaluation.statistical import cohens_d
+
+        a = np.array([1.0, 2.0, 3.0])
+        d, label = cohens_d(a, a.copy())
+        assert d == 0.0
+
+    def test_known_effect_size(self) -> None:
+        """Groups with known separation -> correct d."""
+        from atsm.evaluation.statistical import cohens_d
+
+        # Two groups with clear separation
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+        d, label = cohens_d(a, b)
+        assert d > 0  # a > b
+        assert label == "large"
+
+    def test_small_effect(self) -> None:
+        """Slightly different groups -> small effect."""
+        from atsm.evaluation.statistical import cohens_d
+
+        rng = np.random.default_rng(42)
+        a = rng.normal(0.1, 1.0, 100)
+        b = rng.normal(0.0, 1.0, 100)
+        d, label = cohens_d(a, b)
+        assert abs(d) < 0.5  # small or negligible
+
+
+class TestPairedTtest:
+    """Paired t-test produces correct results."""
+
+    def test_significant_difference(self) -> None:
+        """Clearly different groups -> significant p-value."""
+        from atsm.evaluation.statistical import paired_ttest
+
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+        result = paired_ttest(a, b)
+
+        assert result.test_name == "paired_ttest"
+        assert result.p_value < 0.05
+        assert result.significant is True
+        assert result.mean_diff > 0
+        assert result.ci_lower > 0  # CI should not contain 0
+
+    def test_identical_groups(self) -> None:
+        """Identical groups -> not significant."""
+        from atsm.evaluation.statistical import paired_ttest
+
+        a = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        result = paired_ttest(a, a.copy())
+
+        assert result.p_value == 1.0
+        assert result.significant is False
+        assert result.mean_diff == 0.0
+
+    def test_unequal_lengths_raises(self) -> None:
+        """Unequal lengths -> ValueError."""
+        from atsm.evaluation.statistical import paired_ttest
+
+        with pytest.raises(ValueError, match="equal lengths"):
+            paired_ttest(np.array([1.0, 2.0]), np.array([1.0]))
+
+    def test_too_few_observations_raises(self) -> None:
+        """Fewer than 2 observations -> ValueError."""
+        from atsm.evaluation.statistical import paired_ttest
+
+        with pytest.raises(ValueError, match="at least 2"):
+            paired_ttest(np.array([1.0]), np.array([2.0]))
+
+
+class TestWilcoxon:
+    """Wilcoxon signed-rank test."""
+
+    def test_significant_difference(self) -> None:
+        """Clearly different groups -> significant (needs n>=6 for p<0.05)."""
+        from atsm.evaluation.statistical import wilcoxon_test
+
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+        result = wilcoxon_test(a, b)
+
+        assert result.test_name == "wilcoxon"
+        assert result.p_value < 0.05
+        assert result.significant is True
+
+    def test_identical_groups(self) -> None:
+        """Identical groups -> not significant."""
+        from atsm.evaluation.statistical import wilcoxon_test
+
+        a = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        result = wilcoxon_test(a, a.copy())
+
+        assert result.p_value == 1.0
+        assert result.significant is False
+
+
+class TestBootstrapCI:
+    """Bootstrap confidence intervals."""
+
+    def test_significant_difference(self) -> None:
+        """Clearly different groups -> CI excludes 0."""
+        from atsm.evaluation.statistical import bootstrap_ci
+
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+        result = bootstrap_ci(a, b)
+
+        assert result.test_name == "bootstrap_ci"
+        assert result.ci_lower > 0  # entire CI is positive
+        assert result.significant is True
+        assert result.mean_diff > 0
+
+    def test_overlapping_groups(self) -> None:
+        """Similar groups -> CI contains 0."""
+        from atsm.evaluation.statistical import bootstrap_ci
+
+        rng = np.random.default_rng(42)
+        a = rng.normal(0.0, 1.0, 50)
+        b = rng.normal(0.0, 1.0, 50)
+        result = bootstrap_ci(a, b)
+
+        # With similar groups, CI should contain 0 most of the time
+        assert result.ci_lower < result.ci_upper
+
+    def test_reproducible(self) -> None:
+        """Same seed -> same CI."""
+        from atsm.evaluation.statistical import bootstrap_ci
+
+        a = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        b = np.array([0.5, 1.5, 2.5, 3.5, 4.5])
+        r1 = bootstrap_ci(a, b, seed=42)
+        r2 = bootstrap_ci(a, b, seed=42)
+        assert r1.ci_lower == r2.ci_lower
+        assert r1.ci_upper == r2.ci_upper
+
+
+class TestCompareGroups:
+    """compare_groups runs all frequentist tests."""
+
+    def test_all_tests_populated(self) -> None:
+        """ComparisonResult has all three test results."""
+        from atsm.evaluation.statistical import compare_groups
+
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+
+        result = compare_groups(
+            a, b,
+            group_a_name="Teacher",
+            group_b_name="NoTeacher",
+            metric_name="sharpe",
+        )
+
+        assert result.group_a_name == "Teacher"
+        assert result.ttest.test_name == "paired_ttest"
+        assert result.wilcoxon.test_name == "wilcoxon"
+        assert result.bootstrap.test_name == "bootstrap_ci"
+        assert result.bayesian is None  # not requested
+
+    def test_format_comparison(self) -> None:
+        """format_comparison produces readable output."""
+        from atsm.evaluation.statistical import compare_groups, format_comparison
+
+        a = np.array([10.0, 11.0, 12.0, 13.0, 14.0])
+        b = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+        result = compare_groups(a, b)
+        formatted = format_comparison(result)
+
+        assert "Paired t-test" in formatted
+        assert "Wilcoxon" in formatted
+        assert "Bootstrap CI" in formatted
+
+
+class TestBayesianComparison:
+    """Bayesian posterior comparison with PyMC."""
+
+    @pytest.mark.slow
+    def test_clearly_different_groups(self) -> None:
+        """Clearly different groups -> P(A>B) near 1.0."""
+        from atsm.evaluation.statistical import bayesian_comparison
+
+        rng = np.random.default_rng(42)
+        a = rng.normal(10.0, 1.0, 30)
+        b = rng.normal(0.0, 1.0, 30)
+
+        result = bayesian_comparison(a, b, num_samples=500, num_chains=2, seed=42)
+
+        assert result.prob_a_greater > 0.95
+        assert result.mean_diff_posterior > 5.0
+        assert result.hdi_lower > 0  # HDI should not contain 0
+        assert result.num_samples > 0
+
+    @pytest.mark.slow
+    def test_similar_groups(self) -> None:
+        """Similar groups -> P(A>B) near 0.5."""
+        from atsm.evaluation.statistical import bayesian_comparison
+
+        rng = np.random.default_rng(42)
+        a = rng.normal(5.0, 1.0, 30)
+        b = rng.normal(5.0, 1.0, 30)
+
+        result = bayesian_comparison(a, b, num_samples=500, num_chains=2, seed=42)
+
+        assert 0.2 < result.prob_a_greater < 0.8  # uncertain
+        assert result.prob_in_rope > 0.1  # difference likely in ROPE
+
+    @pytest.mark.slow
+    def test_rope_probability(self) -> None:
+        """ROPE probability computed correctly."""
+        from atsm.evaluation.statistical import bayesian_comparison
+
+        rng = np.random.default_rng(42)
+        a = rng.normal(5.0, 0.5, 30)
+        b = rng.normal(5.0, 0.5, 30)
+
+        result = bayesian_comparison(
+            a, b, rope=(-0.5, 0.5), num_samples=500, num_chains=2, seed=42,
+        )
+
+        # With similar groups and wide ROPE, most of the posterior should be in ROPE
+        assert result.prob_in_rope > 0.3
+        assert result.rope_lower == -0.5
+        assert result.rope_upper == 0.5

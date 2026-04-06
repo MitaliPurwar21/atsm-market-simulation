@@ -111,6 +111,7 @@ def train_student(
 
             # Compute student reward using DSR module
             current_weights = action_np  # action IS the portfolio weights
+            prev_value = reward_calc.prev_value  # capture before compute() overwrites
             reward, _reward_info = reward_calc.compute(
                 portfolio_value=info["portfolio_value"],
                 current_weights=current_weights,
@@ -119,9 +120,9 @@ def train_student(
             episode_return += reward
             episode_length += 1
             episode_returns_list.append(
-                (info["portfolio_value"] - reward_calc.prev_value)
-                / max(reward_calc.prev_value, 1.0)
-                if reward_calc.prev_value > 0
+                (info["portfolio_value"] - prev_value)
+                / max(prev_value, 1.0)
+                if prev_value > 0
                 else 0.0
             )
 
@@ -147,7 +148,7 @@ def train_student(
                 if len(episode_returns_list) > 1:
                     ep_returns_arr = np.array(episode_returns_list)
                     mean_r = float(np.mean(ep_returns_arr))
-                    std_r = float(np.std(ep_returns_arr))
+                    std_r = float(np.std(ep_returns_arr, ddof=1))
                     sharpe = mean_r / max(std_r, 1e-8) * np.sqrt(252)
                 else:
                     sharpe = 0.0
