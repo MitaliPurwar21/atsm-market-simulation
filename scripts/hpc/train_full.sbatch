@@ -42,6 +42,24 @@ if [ -f "${CKPT_DIR}/final.pt" ]; then
     exit 0
 fi
 
+# --- Step 1: Train zoo agents to RL v2 (~30 min) ---
+# 4 types get RL: market_maker, momentum, mean_reversion, manipulator
+# 2 types stay rule-based: noise (random by design), institutional (TWAP)
+# Result: 9 RL + 6 rule-based = 15 agents
+ZOO_DIR="zoo_checkpoints/atsm-hpc-full"
+if [ -d "$ZOO_DIR" ] && [ "$(ls -A $ZOO_DIR/*.pt 2>/dev/null)" ]; then
+    echo "Zoo checkpoints found — skipping zoo training"
+else
+    echo "Training zoo agents to RL v2..."
+    python scripts/train_zoo.py \
+        --config configs/hpc_full.yaml \
+        --output-dir zoo_checkpoints \
+        --device cuda \
+        --log-level INFO
+    echo "Zoo training complete at: $(date)"
+fi
+
+# --- Step 2: Train student + teacher (~4-5 days) ---
 RESUME_ARG=""
 LATEST_CKPT=$(ls -t ${CKPT_DIR}/checkpoint_*.pt 2>/dev/null | head -1)
 if [ -n "$LATEST_CKPT" ]; then
@@ -55,6 +73,7 @@ python scripts/train.py \
     --config configs/hpc_full.yaml \
     --device cuda \
     --checkpoint-dir checkpoints \
+    --zoo-checkpoints "$ZOO_DIR" \
     --log-level INFO \
     $RESUME_ARG
 

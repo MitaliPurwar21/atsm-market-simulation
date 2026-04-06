@@ -135,6 +135,7 @@ ppo:
   max_grad_norm: 0.5           # gradient clipping
   rollout_length: 4096         # 4x default — much more stable advantage estimation
   target_kl: 0.01              # tighter than default 0.015 — prevents destructive updates
+  seq_len: 32                   # LSTM truncated BPTT chunk length (2000 steps / 32 = 62 chunks)
 
 training:
   total_student_steps: 10000000     # 10M steps — ensures convergence plateau
