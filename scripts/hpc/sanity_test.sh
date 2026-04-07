@@ -8,11 +8,14 @@
 #   4. PPO teacher + LSTM student (truncated BPTT) with RL zoo agents
 #   5. Checkpoint save/load
 #
-# Usage:
-#   bash scripts/hpc/sanity_test.sh          # local (CPU, ~3-5 min)
-#   bash scripts/hpc/sanity_test.sh cuda     # HPC with GPU (~1-2 min)
+# Usage (on HPC, inside an interactive srun session):
+#   srun --account=torch_pr_932_general --partition=l40s_public --gres=gpu:l40s:1 --mem=32GB --time=00:15:00 --pty bash
+#   cd /scratch/ig2671/student-teacher
+#   module load anaconda3/2025.06 && eval "$(conda shell.bash hook)" && conda activate /scratch/ig2671/conda_envs/atsm
+#   bash scripts/hpc/sanity_test.sh cuda
 #
-# Expected: completes with no errors.
+# Usage (local, CPU):
+#   bash scripts/hpc/sanity_test.sh
 
 set -euo pipefail
 
@@ -28,6 +31,9 @@ echo "=== ATSM HPC Sanity Test ==="
 echo "Project dir: $PROJECT_DIR"
 echo "Device: $DEVICE"
 echo "Python: $(python --version)"
+if [ "$DEVICE" = "cuda" ]; then
+    echo "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo 'N/A')"
+fi
 echo ""
 
 # Step 1: Unit tests
@@ -81,7 +87,7 @@ fi
 echo ""
 echo "=== All sanity checks passed ==="
 echo ""
-echo "Ready for HPC. Training pipeline:"
-echo "  1. sbatch scripts/hpc/train_full.sbatch"
-echo "  2. sbatch scripts/hpc/train_ablations.sbatch"
-echo "  3. sbatch scripts/hpc/evaluate.sbatch"
+echo "Ready for HPC. Submit jobs:"
+echo "  sbatch scripts/hpc/train_full.sbatch"
+echo "  sbatch scripts/hpc/train_ablations.sbatch  (after main training)"
+echo "  sbatch scripts/hpc/evaluate.sbatch          (after ablations)"

@@ -94,11 +94,13 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # Build student network
+    dim_ff = config.student.dim_ff or (config.student.hidden_dim * 4)
     student_network = AssetTemporalTransformer(
         num_assets=config.market.num_assets,
         d_model=config.student.hidden_dim,
         n_layers=config.student.num_layers,
         n_heads=config.student.num_heads,
+        dim_ff=dim_ff,
         lstm_hidden=config.student.lstm_hidden,
         dropout=config.student.dropout,
     ).to(device)
@@ -153,7 +155,11 @@ def main() -> None:
         from atsm.envs.market_env import MultiAssetMarketEnv
 
         logger.info("Running imitation pre-training (behavioral cloning)")
-        bc_env = MultiAssetMarketEnv(config=config.market, seed=config.seed)
+        bc_env = MultiAssetMarketEnv(
+            config=config.market,
+            agent_configs=config.agents,
+            seed=config.seed,
+        )
         obs_data, expert_data = collect_expert_data(
             bc_env, num_episodes=100, seed=config.seed,
         )

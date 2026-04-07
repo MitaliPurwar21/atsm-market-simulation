@@ -299,7 +299,13 @@ class RLZooAgent(BaseZooAgent):
             episode_length=episode_length,
         )
 
-        self.device = device or torch.device("cpu")
+        if device is not None:
+            self.device = device
+        elif network is not None:
+            # Infer device from the network's parameters
+            self.device = next(network.parameters()).device
+        else:
+            self.device = torch.device("cpu")
         self.network = network or ZooRLNetwork().to(self.device)
         self._base_order_size: float = 10.0
 

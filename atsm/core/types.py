@@ -408,6 +408,7 @@ class StudentConfig:
     hidden_dim: int = 128
     num_layers: int = 3
     num_heads: int = 4
+    dim_ff: int | None = None  # FFN dimension; None = 4x hidden_dim
     lstm_hidden: int = 128
     dropout: float = 0.1
     lr: float = 3e-4

@@ -1,59 +1,60 @@
-# ATSM HPC Full-Scale Configuration — Optimized for Best Learning
-# Target: NYU Greene HPC (A100 80GB GPUs)
-# Estimated: ~4-5 days single A100, or ~1.5 days with 3 GPUs (seed parallelism)
+# ATSM HPC Full-Scale Configuration — Best Quality, Unlimited Compute
+# Target: NYU Torch HPC (L40S 46GB GPUs, l40s_public partition)
+# Estimated: ~2 days on single L40S
 #
 # Design principles:
-#   1. PPO update_epochs=4 (not 10) — prevents policy overfitting to single batch
-#   2. Rollout=4096 — stable advantage estimates with low variance
-#   3. Target KL=0.01 — tight early stopping prevents destructive updates
-#   4. 16 minibatches — better gradient estimates (A100 VRAM allows it)
-#   5. Teacher burn_in=200 — let student establish baseline before curriculum
-#   6. Imitation 500 epochs — strong initialization prevents catastrophic exploration
-#   7. 20 eval seeds — NeurIPS-quality statistical significance
-#   8. Zoo RL agents frozen during student training to reduce non-stationarity
+#   1. d_model=256, 4 layers, dim_ff=1024 — full capacity for cross-asset patterns
+#   2. gamma=0.997 — 333-step horizon captures multi-regime dynamics
+#   3. seq_len=128 — LSTM BPTT covers discount horizon for regime patterns
+#   4. PPO update_epochs=4 — prevents policy overfitting to single batch
+#   5. 8 minibatches — stable gradients (2500/128=19 chunks, ~2-3 per batch)
+#   6. target_kl=0.015 — Dirichlet KL naturally higher, avoid early stopping
+#   7. Imitation 300 epochs — strong warm start without expert lock-in
+#   8. Teacher burn_in=100 — engage curriculum after BC warm start
+#   9. 30 eval seeds — NeurIPS-quality statistical power
+#  10. 30K outer iterations — teacher fully converges
 
 name: "atsm-hpc-full"
 seed: 42
 wandb_project: "atsm"
 wandb_entity: ""
-tags: ["hpc", "full-scale", "paper", "nyu-greene"]
+tags: ["hpc", "full-scale", "paper", "nyu-torch", "l40s"]
 
 market:
   num_assets: 5
-  episode_length: 2000        # 2x default — longer episodes capture regime transitions
+  episode_length: 2500          # ~5 regime transitions per episode
   tick_size: 0.01
   fee_rate: 0.001
   initial_prices: [100.0, 100.0, 100.0, 100.0, 100.0]
   initial_cash: 1000000.0
-  drifts: [0.0001, 0.00008, 0.00012, 0.00009, 0.00011]  # slight heterogeneity
-  volatilities: [0.002, 0.0018, 0.0022, 0.0025, 0.0015]  # realistic variation
+  drifts: [0.0001, 0.00008, 0.00012, 0.00009, 0.00011]
+  volatilities: [0.002, 0.0018, 0.0022, 0.0025, 0.0015]
   regime:
     initial: "bull"
-    # Default transition matrix is well-calibrated: ~250 steps in bull,
-    # ~330 steps in bear, ~200 steps in crisis on average
 
 student:
   # --- Architecture ---
-  hidden_dim: 256              # 2x default — captures cross-asset dependencies
-  num_layers: 4                # sweet spot: 3 underfits multi-asset, 6 overfits
-  num_heads: 8                 # 256/8 = 32-dim per head, proven effective
-  lstm_hidden: 256             # match hidden_dim for consistent capacity
-  dropout: 0.05               # lower than default 0.1 — RL benefits from less regularization
+  hidden_dim: 256               # full capacity for cross-asset dependencies
+  num_layers: 4                 # deep cross-asset feature extraction
+  num_heads: 8                  # 256/8 = 32-dim per head
+  dim_ff: 1024                  # 4x d_model (Vaswani et al. 2017)
+  lstm_hidden: 256              # match d_model
+  dropout: 0.05                 # low — RL has implicit regularization
 
   # --- PPO learning rate ---
-  lr: 0.00025                  # slightly below 3e-4 — more stable long-term convergence
+  lr: 0.00025
 
   # --- Reward shaping ---
-  turnover_penalty: 0.001      # default — well-calibrated
-  drawdown_penalty: 0.5        # default — keeps risk management active
-  drawdown_threshold: 0.08     # 8% drawdown triggers penalty
-  dsr_eta: 0.005               # slower EMA than default 0.01 — smoother DSR signal
+  turnover_penalty: 0.001
+  drawdown_penalty: 0.5
+  drawdown_threshold: 0.08
+  dsr_eta: 0.005                # ~200-step EMA window
 
-  # --- Imitation pre-training (critical for convergence speed) ---
+  # --- Imitation pre-training ---
   imitation_pretrain: true
-  imitation_lr: 0.0005         # half of default — prevents overfitting expert
-  imitation_epochs: 500        # 10x default — strong initialization from expert blend
-  imitation_batch_size: 512    # 2x default — smoother gradients
+  imitation_lr: 0.0005
+  imitation_epochs: 300         # strong init without expert lock-in
+  imitation_batch_size: 1024
 
   # --- Portfolio constraints ---
   max_single_asset_weight: 0.30
@@ -63,91 +64,85 @@ teacher:
   type: "ppo"
 
   # --- Curriculum warmup ---
-  warmup_sharpe_threshold: 0.3  # higher bar than default 0.2 — student must be competent
-                                 # before teacher intervenes
+  warmup_sharpe_threshold: 0.2
 
   # --- ZPD reward weights ---
-  improvement_weight: 0.5       # improvement signal is most important
-  difficulty_weight: 0.3        # difficulty targeting via Gaussian
-  diversity_weight: 0.2         # diversity prevents collapse
+  improvement_weight: 0.5
+  difficulty_weight: 0.3
+  diversity_weight: 0.2
 
   # --- ZPD targeting ---
-  zpd_target_base: 0.3         # target starts at Sharpe=0.3
-  zpd_target_slope: 0.5        # steeper annealing — pushes harder as student improves
-  zpd_sigma: 0.25              # tighter Gaussian — more precise difficulty targeting
+  zpd_target_base: 0.2
+  zpd_target_slope: 0.3
+  zpd_sigma: 0.25
 
   # --- Teacher PPO ---
-  lr: 0.0002                   # lower than student — teacher updates are noisier
-  entropy_coeff: 0.08          # higher than default 0.05 — teacher needs MORE exploration
+  lr: 0.0002
+  entropy_coeff: 0.05
 
   # --- Stability ---
-  burn_in_iterations: 200      # 4x default — teacher must observe established student
-  collapse_entropy_threshold: 0.3  # lower threshold — catch collapse earlier
-  collapse_patience: 300       # but give it time before intervening
-  initial_random_configs: 200  # 4x default — better GP prior for BO teacher
+  burn_in_iterations: 100
+  collapse_entropy_threshold: 0.3
+  collapse_patience: 300
+  initial_random_configs: 200
 
 agents:
-  # Market makers: 3 instances, RL-enabled for realistic adaptive behavior
   - agent_type: "market_maker"
     count: 3
     rl_enabled: true
     aggressiveness: 1.0
 
-  # Momentum traders: create trending behavior
   - agent_type: "momentum"
     count: 3
     rl_enabled: true
     aggressiveness: 1.0
 
-  # Mean reversion: provide counter-pressure to momentum
   - agent_type: "mean_reversion"
     count: 2
     rl_enabled: true
     aggressiveness: 1.0
 
-  # Manipulator: adversarial pressure (spoofing)
   - agent_type: "manipulator"
     count: 1
     rl_enabled: true
     aggressiveness: 1.0
 
-  # Noise traders: provide liquidity and realistic randomness
   - agent_type: "noise"
     count: 4
-    rl_enabled: false          # noise stays rule-based by design
+    rl_enabled: false
     aggressiveness: 1.0
 
-  # Institutional: large TWAP orders creating subtle pressure
   - agent_type: "institutional"
     count: 2
-    rl_enabled: false          # TWAP logic is sufficient
+    rl_enabled: false
     aggressiveness: 1.0
 
 ppo:
-  lr: 0.00025                  # stable learning rate for all PPO agents
-  clip_eps: 0.2                # standard — no reason to change
-  entropy_coeff: 0.01          # exploration bonus for student/zoo
-  value_coeff: 0.5             # standard
-  gae_lambda: 0.95             # standard — good bias-variance tradeoff
-  gamma: 0.995                 # slightly higher than 0.99 — financial tasks have long horizons
-  num_minibatches: 16          # A100 can handle it — better gradient estimates
-  update_epochs: 4             # KEY: 4 not 10 — prevents policy overfitting per batch
-  max_grad_norm: 0.5           # gradient clipping
-  rollout_length: 4096         # 4x default — much more stable advantage estimation
-  target_kl: 0.01              # tighter than default 0.015 — prevents destructive updates
-  seq_len: 32                   # LSTM truncated BPTT chunk length (2000 steps / 32 = 62 chunks)
+  lr: 0.00025
+  clip_eps: 0.2
+  entropy_coeff: 0.005          # Dirichlet provides structured exploration
+  value_coeff: 0.5
+  gae_lambda: 0.95
+  gamma: 0.997                  # 333-step horizon for regime-aware decisions
+  num_minibatches: 8
+  update_epochs: 4
+  max_grad_norm: 0.5
+  rollout_length: 2500          # matches episode_length (1 episode per PPO update)
+  target_kl: 0.015
+  seq_len: 128                  # BPTT covers discount horizon (2500/128=19 chunks)
 
 training:
-  total_student_steps: 10000000     # 10M steps — ensures convergence plateau
-  outer_iterations: 20000           # 4x default — teacher needs many iterations
-  zoo_training_steps: 2000000       # 4x default — zoo agents fully converge
+  total_student_steps: 75000000      # 30K iters × 2500 steps
+  outer_iterations: 30000            # teacher fully converges
+  zoo_training_steps: 2000000
   zoo_max_steps: 2500000
   zoo_eval_interval: 200000
   zoo_eval_window: 100
-  checkpoint_every: 500             # every 500 iterations — ~40 checkpoints total
-  eval_every: 200                   # evaluate every 200 outer iterations
+  checkpoint_every: 200              # tighter for 30K run (~150 checkpoints)
+  eval_every: 100                    # smooth learning curves for paper
 
 evaluation:
   seeds: [42, 123, 456, 789, 1024, 2048, 3072, 4096, 5120, 6144,
-          7168, 8192, 9216, 10240, 11264, 12288, 13312, 14336, 15360, 16384]
-  num_eval_episodes: 200            # 4x default — more stable metric estimates
+          7168, 8192, 9216, 10240, 11264, 12288, 13312, 14336, 15360, 16384,
+          17408, 18432, 19456, 20480, 21504, 22528, 23552, 24576, 25600, 26624]
+  num_eval_episodes: 200

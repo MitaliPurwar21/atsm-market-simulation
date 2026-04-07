@@ -321,33 +321,34 @@ class TestLSTMSequencePPO:
 
     def test_sequence_ppo_update_runs(self) -> None:
         """PPO update with sequence path completes without error."""
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model = AssetTemporalTransformer(
             num_assets=5, d_model=32, n_layers=1,
             n_heads=2, lstm_hidden=16, dropout=0.0,
-        )
+        ).to(device)
         config = PPOConfig(
             lr=1e-3, seq_len=8, update_epochs=2,
             num_minibatches=2, rollout_length=32,
         )
-        agent = PPOAgent(model, config)
+        agent = PPOAgent(model, config, device=device)
 
         buf = RolloutBuffer(
             buffer_size=32, obs_dim=769, action_dim=6, lstm_hidden_dim=16,
         )
 
         # Fill buffer with real forward passes
-        lstm_state = model.init_lstm_state(batch_size=1)
+        lstm_state = model.init_lstm_state(batch_size=1, device=device)
         for _ in range(32):
-            obs = torch.randn(1, 769)
+            obs = torch.randn(1, 769, device=device)
             with torch.no_grad():
                 action, log_prob, _, value, lstm_state = (
                     model.get_action_and_value(obs, lstm_state)
                 )
-            h_np = lstm_state[0].squeeze(0).numpy()
-            c_np = lstm_state[1].squeeze(0).numpy()
+            h_np = lstm_state[0].squeeze(0).cpu().numpy()
+            c_np = lstm_state[1].squeeze(0).cpu().numpy()
             buf.add(
-                obs=obs.squeeze(0).numpy(),
-                action=action.squeeze(0).numpy(),
+                obs=obs.squeeze(0).cpu().numpy(),
+                action=action.squeeze(0).cpu().numpy(),
                 log_prob=log_prob.item(),
                 reward=0.01,
                 terminated=False,

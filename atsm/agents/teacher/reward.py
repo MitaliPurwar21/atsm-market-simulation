@@ -104,6 +104,8 @@ class TeacherRewardCalculator:
         zpd_target_slope: float | None = None,
         zpd_sigma: float | None = None,
         entropy_coeff: float | None = None,
+        collapse_entropy_threshold: float | None = None,
+        collapse_patience: int | None = None,
     ) -> None:
         """Initialize the reward calculator.
 
@@ -115,6 +117,9 @@ class TeacherRewardCalculator:
             zpd_target_base: Base target Sharpe for difficulty. Falls back to constants.py.
             zpd_target_slope: Slope for target annealing. Falls back to constants.py.
             zpd_sigma: Gaussian sigma for difficulty. Falls back to constants.py.
+            entropy_coeff: Initial entropy coefficient. Falls back to 0.05.
+            collapse_entropy_threshold: Entropy below this triggers collapse count.
+            collapse_patience: Iterations of low entropy before doubling coeff.
         """
         self._burn_in_iterations = burn_in_iterations
         self._improvement_weight = improvement_weight if improvement_weight is not None else ZPD_IMPROVEMENT_WEIGHT
@@ -123,6 +128,8 @@ class TeacherRewardCalculator:
         self._zpd_target_base = zpd_target_base if zpd_target_base is not None else ZPD_TARGET_BASE
         self._zpd_target_slope = zpd_target_slope if zpd_target_slope is not None else ZPD_TARGET_SLOPE
         self._zpd_sigma = zpd_sigma if zpd_sigma is not None else ZPD_SIGMA
+        self._collapse_entropy_threshold = collapse_entropy_threshold if collapse_entropy_threshold is not None else COLLAPSE_ENTROPY_THRESHOLD
+        self._collapse_patience = collapse_patience if collapse_patience is not None else COLLAPSE_PATIENCE
         self._iteration: int = 0
         self.burn_in_complete: bool = False
 
@@ -279,16 +286,16 @@ class TeacherRewardCalculator:
         Args:
             entropy: Current Shannon entropy of discrete action distributions.
         """
-        if entropy < COLLAPSE_ENTROPY_THRESHOLD:
+        if entropy < self._collapse_entropy_threshold:
             self._low_entropy_count += 1
-            if self._low_entropy_count >= COLLAPSE_PATIENCE:
+            if self._low_entropy_count >= self._collapse_patience:
                 old_coeff = self.entropy_coeff
                 self.entropy_coeff *= COLLAPSE_ENTROPY_MULTIPLIER
                 logger.warning(
                     "Teacher collapse detected (entropy=%.3f < %.3f for %d iters). "
                     "Increasing entropy_coeff: %.4f -> %.4f",
                     entropy,
-                    COLLAPSE_ENTROPY_THRESHOLD,
+                    self._collapse_entropy_threshold,
                     self._low_entropy_count,
                     old_coeff,
                     self.entropy_coeff,

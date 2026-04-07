@@ -121,6 +121,8 @@ def train_outer_loop(
             zpd_sigma=teacher_config.zpd_sigma,
             burn_in_iterations=teacher_config.burn_in_iterations,
             entropy_coeff=teacher_config.entropy_coeff,
+            collapse_entropy_threshold=teacher_config.collapse_entropy_threshold,
+            collapse_patience=teacher_config.collapse_patience,
         )
     teacher_reward_calc = TeacherRewardCalculator(**teacher_reward_kwargs)
 

@@ -144,13 +144,13 @@ class TestConfigLoader:
 
         config = load_config("configs/hpc_full.yaml")
         assert config.name == "atsm-hpc-full"
-        assert config.training.total_student_steps == 10_000_000
-        assert config.training.outer_iterations == 20_000
+        assert config.training.total_student_steps == 75_000_000
+        assert config.training.outer_iterations == 30_000
         assert config.student.hidden_dim == 256
-        assert config.ppo.num_minibatches == 16
+        assert config.ppo.num_minibatches == 8
         assert config.ppo.update_epochs == 4
-        assert config.ppo.rollout_length == 4096
-        assert len(config.evaluation.seeds) == 20
+        assert config.ppo.rollout_length == 2500
+        assert len(config.evaluation.seeds) == 30
 
     def test_missing_config_raises(self) -> None:
         """FileNotFoundError for missing config."""
@@ -197,7 +197,7 @@ class TestConfigLoader:
         from atsm.configs.loader import load_config
 
         config = load_config("configs/hpc_full.yaml")
-        assert config.ppo.target_kl == 0.01
+        assert config.ppo.target_kl == 0.015
 
 
 # ===========================================================================
