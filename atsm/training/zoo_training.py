@@ -615,21 +615,27 @@ class VectorizedZooSimulator:
         cancel_mask = (action_types == 5)
         nothing_mask = (action_types == 0)
 
-        # BUY fill probability: higher when price dropped (favorable for buyer)
-        buy_fill_prob = 0.3 + 0.4 * torch.clamp(
+        # Price offset from agent's action affects fill probability:
+        # Orders close to mid (small offset) fill easily, far orders rarely fill.
+        # offset_ticks = |action[1]| * 5.0 (maps tanh output to 0-5 tick range)
+        offset_ticks = torch.abs(actions[:, 1]) * 5.0
+        offset_penalty = 1.0 / (1.0 + offset_ticks * 0.3)  # steeper decay than before
+
+        # BUY fill: base 0.15 (not 0.30) + price move bonus, scaled by offset
+        buy_fill_prob = (0.15 + 0.35 * torch.clamp(
             -price_change / (self.prices * 0.001 + 1e-8), min=0.0,
-        )
-        buy_fill_prob = torch.clamp(buy_fill_prob, max=0.9)
+        )) * offset_penalty
+        buy_fill_prob = torch.clamp(buy_fill_prob, min=0.01, max=0.7)
         buy_rand = torch.rand(
             self.batch_size, device=self.device, generator=self._gen,
         )
         filled_buy = (buy_rand < buy_fill_prob) & buy_mask
 
-        # SELL fill probability: higher when price rose (favorable for seller)
-        sell_fill_prob = 0.3 + 0.4 * torch.clamp(
+        # SELL fill: same logic, price rose = better for seller
+        sell_fill_prob = (0.15 + 0.35 * torch.clamp(
             price_change / (self.prices * 0.001 + 1e-8), min=0.0,
-        )
-        sell_fill_prob = torch.clamp(sell_fill_prob, max=0.9)
+        )) * offset_penalty
+        sell_fill_prob = torch.clamp(sell_fill_prob, min=0.01, max=0.7)
         sell_rand = torch.rand(
             self.batch_size, device=self.device, generator=self._gen,
         )
@@ -962,7 +968,12 @@ def _train_zoo_agent_vectorized(
     history: dict[str, list[float]] = {"reward": [], "pnl": []}
     converged = False
     steps_done = 0
+    ppo_updates_done = 0
     episode_length = 1000  # reset all envs every 1000 simulator steps
+    # Require minimum PPO updates before checking convergence.
+    # With batch_size=1024, 500 updates = 512K transitions = meaningful training.
+    # Prevents false convergence from batch-mean smoothing.
+    min_ppo_updates_before_eval = 500
 
     # Get initial obs
     sim.reset()
@@ -1043,9 +1054,13 @@ def _train_zoo_agent_vectorized(
             ppo_agent.update(buffer)
             buffer.reset()
             gpu_ptr = 0
+            ppo_updates_done += 1
 
-        # Convergence check
-        if steps_done % eval_interval < batch_size and steps_done > batch_size:
+        # Convergence check — gated by minimum PPO updates to prevent
+        # false convergence from batch-mean smoothing over 1024 envs
+        if (steps_done % eval_interval < batch_size
+                and steps_done > batch_size
+                and ppo_updates_done >= min_ppo_updates_before_eval):
             hold_time_avg = metrics["hold_time_avg"].item()
             trade_freq_ratio = metrics["trade_frequency_ratio"].mean().item()
             eval_metrics = {
@@ -1058,8 +1073,8 @@ def _train_zoo_agent_vectorized(
             }
             converged, reason = check_convergence(agent_type, eval_metrics)
             logger.info(
-                "Zoo %s at %d/%d steps (GPU-vec): %s | mean_reward=%.4f",
-                agent_type.value, steps_done, max_steps, reason,
+                "Zoo %s at %d/%d steps, %d PPO updates (GPU-vec): %s | mean_reward=%.4f",
+                agent_type.value, steps_done, max_steps, ppo_updates_done, reason,
                 float(np.mean(recent_rewards[-50:])),
             )
 
