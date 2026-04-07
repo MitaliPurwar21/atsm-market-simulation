@@ -75,16 +75,21 @@ class ZooRLNetwork(nn.Module):
         self,
         obs_dim: int = ZOO_OBS_DIM,
         hidden_dim: int = 128,
+        action_types: int = ZOO_ACTION_TYPES,
     ) -> None:
         """Initialize the zoo RL network.
 
         Args:
             obs_dim: Observation dimension.
             hidden_dim: Hidden layer width.
+            action_types: Number of discrete action types (3 for standard
+                agents, 6 for manipulator which adds SPOOF_BUY, SPOOF_SELL,
+                CANCEL_ALL).
         """
         super().__init__()
         self.obs_dim = obs_dim
         self.hidden_dim = hidden_dim
+        self.action_types = action_types
 
         # Shared backbone
         self.backbone = nn.Sequential(
@@ -94,8 +99,8 @@ class ZooRLNetwork(nn.Module):
             nn.ReLU(),
         )
 
-        # Discrete head: action type (DO_NOTHING, BUY, SELL)
-        self.action_type_head = nn.Linear(hidden_dim, ZOO_ACTION_TYPES)
+        # Discrete head: action type
+        self.action_type_head = nn.Linear(hidden_dim, action_types)
 
         # Continuous heads: price offset and size fraction
         self.price_offset_mean = nn.Linear(hidden_dim, 1)
@@ -370,6 +375,10 @@ class RLZooAgent(BaseZooAgent):
             size = self._base_order_size * size_fraction
             return [self._make_limit_order(OrderSide.SELL, price, size)]
 
+        # Extended manipulator actions (types 3-5): no real orders emitted
+        # SPOOF_BUY (3), SPOOF_SELL (4), CANCEL_ALL (5) are handled by
+        # the simulator which tracks spoof counts; the agent emits no
+        # actual orders for these actions.
         return []
 
     def _on_reset(self) -> None:

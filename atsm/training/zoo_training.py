@@ -27,6 +27,7 @@ Source: PLAN Part 3-4, Phase 3 (Weeks 7-9)
 from __future__ import annotations
 
 import logging
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -224,6 +225,7 @@ class ZooEpisodeSimulator:
         drift: float = 0.0001,
         volatility: float = 0.002,
         seed: int = 42,
+        agent_type: AgentType = AgentType.MARKET_MAKER,
     ) -> None:
         """Initialize the simulator.
 
@@ -233,12 +235,15 @@ class ZooEpisodeSimulator:
             drift: GBM drift per step.
             volatility: GBM volatility per step.
             seed: Random seed.
+            agent_type: Type of agent being trained. Manipulator gets
+                spoof tracking with 6-action support.
         """
         self.rng = np.random.default_rng(seed)
         self.price = initial_price
         self.tick_size = tick_size
         self._drift = drift
         self._volatility = volatility
+        self._agent_type = agent_type
         self._price_history = np.full(50, initial_price, dtype=np.float64)
         self._volume_history = np.zeros(50, dtype=np.float64)
         self._return_history = np.zeros(28, dtype=np.float64)
@@ -248,6 +253,16 @@ class ZooEpisodeSimulator:
         self._orders_filled = 0
         self._orders_cancelled = 0
         self._hold_start_step: int | None = None
+
+        # Fix 1: Rolling windows for fill/cancel rates (replaces cumulative)
+        self._recent_fills: deque[bool] = deque(maxlen=1000)
+        self._recent_cancels: deque[bool] = deque(maxlen=1000)
+
+        # Fix 2: Completed trade hold times for rolling average
+        self._completed_hold_times: deque[float] = deque(maxlen=200)
+
+        # Fix 3: Spoof tracking for manipulator
+        self._spoof_count: int = 0
 
     def reset(self, initial_price: float = 100.0) -> None:
         """Reset for a new episode."""
@@ -261,10 +276,14 @@ class ZooEpisodeSimulator:
         self._orders_filled = 0
         self._orders_cancelled = 0
         self._hold_start_step = None
+        self._recent_fills.clear()
+        self._recent_cancels.clear()
+        self._completed_hold_times.clear()
+        self._spoof_count = 0
 
     def step(
         self, agent: RLZooAgent,
-    ) -> tuple[NDArray[np.float64], float, float, float, float, float, float]:
+    ) -> tuple[NDArray[np.float64], float, float, float, float, float, float, float]:
         """Simulate one step and return observation + metrics.
 
         Dynamics:
@@ -274,13 +293,15 @@ class ZooEpisodeSimulator:
            - SELL filled if price rises (sell high)
            - Fill probability depends on price-vs-order distance
         3. PnL = inventory * price_change (mark-to-market)
+        4. For manipulator: SPOOF_BUY/SPOOF_SELL add fake orders,
+           CANCEL_ALL cancels outstanding spoofs
 
         Args:
             agent: The RL zoo agent.
 
         Returns:
             Tuple of (obs, pnl_delta, inventory, fill_rate, cancel_rate,
-            hold_time, trend_signal).
+            hold_time_avg, trend_signal, trade_frequency_ratio).
         """
         self._step += 1
 
@@ -297,6 +318,9 @@ class ZooEpisodeSimulator:
         self._price_history[-1] = self.price
         self._return_history = np.roll(self._return_history, -1)
         self._return_history[-1] = price_change / max(self._prev_price, 1e-8)
+
+        # Track previous inventory to detect position close
+        prev_inventory = agent.inventory
 
         # Simulate fill based on agent's last action
         # Skip on first step when agent hasn't acted yet (no phantom orders)
@@ -315,20 +339,52 @@ class ZooEpisodeSimulator:
                 if self.rng.random() < fill_prob:
                     inv_change = 5.0
                     self._orders_filled += 1
+                    self._recent_fills.append(True)
+                else:
+                    self._recent_fills.append(False)
+                self._recent_cancels.append(False)
             elif action_type == 2:  # SELL
                 fill_prob = 0.3 + 0.4 * max(0, price_change / max(self.price * 0.001, 1e-8))
                 fill_prob = min(0.9, fill_prob) * (1.0 / (1.0 + offset_ticks * 0.1))
                 if self.rng.random() < fill_prob:
                     inv_change = -5.0
                     self._orders_filled += 1
+                    self._recent_fills.append(True)
+                else:
+                    self._recent_fills.append(False)
+                self._recent_cancels.append(False)
+            elif action_type == 3:  # SPOOF_BUY (manipulator only)
+                self._spoof_count += 1
+                self._recent_fills.append(False)
+                self._recent_cancels.append(False)
+            elif action_type == 4:  # SPOOF_SELL (manipulator only)
+                self._spoof_count += 1
+                self._recent_fills.append(False)
+                self._recent_cancels.append(False)
+            elif action_type == 5:  # CANCEL_ALL (manipulator only)
+                # Cancel all outstanding spoofs
+                cancelled = self._spoof_count
+                self._orders_cancelled += cancelled
+                self._spoof_count = 0
+                self._recent_fills.append(False)
+                self._recent_cancels.append(cancelled > 0)
             else:
+                # DO_NOTHING (action_type == 0)
                 self._orders_cancelled += 1
+                self._recent_fills.append(False)
+                self._recent_cancels.append(True)
 
         agent.inventory += inv_change
 
-        # Track hold time
+        # Fix 2: Track hold time — record completed trades
         if abs(agent.inventory) > 0 and self._hold_start_step is None:
             self._hold_start_step = self._step
+        elif abs(agent.inventory) == 0 and abs(prev_inventory) > 0:
+            # Position just closed — record completed hold time
+            if self._hold_start_step is not None:
+                completed_hold = float(self._step - self._hold_start_step)
+                self._completed_hold_times.append(completed_hold)
+            self._hold_start_step = None
         elif abs(agent.inventory) == 0:
             self._hold_start_step = None
 
@@ -356,15 +412,30 @@ class ZooEpisodeSimulator:
         # Regime one-hot (default bull)
         obs[148] = 1.0  # BULL
 
-        # Metrics
-        total_orders = max(self._orders_submitted, 1)
-        fill_rate = self._orders_filled / total_orders
-        cancel_rate = self._orders_cancelled / total_orders
-        hold_time = float(self._step - self._hold_start_step) if self._hold_start_step else 0.0
+        # Fix 1: Metrics from rolling windows (not cumulative)
+        fill_rate = sum(self._recent_fills) / max(len(self._recent_fills), 1)
+        cancel_rate = sum(self._recent_cancels) / max(len(self._recent_cancels), 1)
+
+        # Fix 2: Hold time from completed trades, not current snapshot
+        hold_time_avg = (
+            float(np.mean(self._completed_hold_times))
+            if self._completed_hold_times
+            else 0.0
+        )
+
         trend_signal = float(np.mean(self._return_history[-10:])) / max(self._volatility, 1e-8)
         position_sign = float(np.sign(agent.inventory))
 
-        return obs, pnl_delta, agent.inventory, fill_rate, cancel_rate, hold_time, trend_signal
+        # Fix 5: trade_frequency_ratio from rolling window
+        baseline_trade_rate = 0.30  # rule-based agents fill ~30% of the time
+        trade_count = sum(1 for f in self._recent_fills if f)
+        actual_trade_rate = trade_count / max(len(self._recent_fills), 1)
+        trade_frequency_ratio = actual_trade_rate / baseline_trade_rate
+
+        return (
+            obs, pnl_delta, agent.inventory, fill_rate, cancel_rate,
+            hold_time_avg, trend_signal, trade_frequency_ratio,
+        )
 
 
 def train_zoo_agent(
@@ -417,7 +488,11 @@ def train_zoo_agent(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Create network and PPO agent
-    network = ZooRLNetwork(obs_dim=ZOO_OBS_DIM, hidden_dim=128).to(device)
+    # Manipulator gets 6 action types (adds SPOOF_BUY, SPOOF_SELL, CANCEL_ALL)
+    action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
+    network = ZooRLNetwork(
+        obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
+    ).to(device)
     ppo_agent = PPOAgent(network, ppo_config, device)
 
     # Create the RL zoo agent wrapper for interaction
@@ -444,6 +519,7 @@ def train_zoo_agent(
         drift=0.0001,
         volatility=0.002,
         seed=seed,
+        agent_type=agent_type,
     )
 
     # Training history
@@ -481,9 +557,10 @@ def train_zoo_agent(
             sim.reset()
 
         # Get environment step from simulator
-        obs, pnl_delta, inventory, fill_rate, cancel_rate, hold_time, trend_signal = (
-            sim.step(agent)
-        )
+        (
+            obs, pnl_delta, inventory, fill_rate, cancel_rate,
+            hold_time_avg, trend_signal, trade_frequency_ratio,
+        ) = sim.step(agent)
 
         # Agent observes and acts
         agent.observe(obs)
@@ -497,7 +574,7 @@ def train_zoo_agent(
             max_inventory=max_inv,
             fill_rate=fill_rate,
             cancel_rate=cancel_rate,
-            hold_time=hold_time,
+            hold_time=hold_time_avg,
             trend_signal=trend_signal,
             position_sign=float(np.sign(inventory)),
         )
@@ -551,11 +628,8 @@ def train_zoo_agent(
                 "mean_abs_inventory": float(np.mean(recent_inventories[-eval_window:])),
                 "max_inventory": max_inv,
                 "fill_rate": float(np.mean(recent_fill_rates[-eval_window:])),
-                "trade_frequency_ratio": float(
-                    np.mean(recent_fill_rates[-eval_window:])
-                    / max(0.3, 1e-8)  # normalized against baseline ~30% fill
-                ),
-                "avg_hold_time": hold_time,
+                "trade_frequency_ratio": trade_frequency_ratio,
+                "avg_hold_time": hold_time_avg,
                 "cancel_rate": float(np.mean(recent_cancel_rates[-eval_window:])),
             }
             converged, reason = check_convergence(agent_type, eval_metrics)
@@ -587,6 +661,7 @@ def train_all_zoo_agents(
     eval_window: int = 50,
     device: torch.device | None = None,
     seed: int = 42,
+    checkpoint_dir: Path | str | None = None,
 ) -> dict[AgentType, ZooRLNetwork]:
     """Train all RL-eligible zoo agents sequentially.
 
@@ -603,6 +678,8 @@ def train_all_zoo_agents(
         eval_window: Rolling evaluation window.
         device: Torch device.
         seed: Random seed.
+        checkpoint_dir: If provided, save checkpoints incrementally after
+            each agent type finishes training (survives preemption).
 
     Returns:
         Dict mapping AgentType to trained ZooRLNetwork for each
@@ -640,6 +717,11 @@ def train_all_zoo_agents(
         )
 
         trained_networks[config.agent_type] = network
+
+        # Fix 4: Save incrementally so preemption doesn't lose progress
+        if checkpoint_dir is not None:
+            save_zoo_checkpoints(trained_networks, checkpoint_dir)
+
         seed += 1000  # offset seed for next agent type
 
     logger.info(
@@ -692,7 +774,10 @@ def load_zoo_checkpoints(
     for agent_type in AgentType:
         ckpt_file = path / f"{agent_type.value}.pt"
         if ckpt_file.exists():
-            network = ZooRLNetwork(obs_dim=ZOO_OBS_DIM, hidden_dim=128)
+            action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
+            network = ZooRLNetwork(
+                obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
+            )
             network.load_state_dict(
                 torch.load(ckpt_file, map_location=device, weights_only=True)
             )

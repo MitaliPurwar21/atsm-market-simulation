@@ -60,6 +60,7 @@ def main() -> None:
     )
 
     # Train all RL-eligible zoo agents using the existing infrastructure
+    output_path = Path(args.output_dir) / config.name
     trained_networks = train_all_zoo_agents(
         agent_configs=config.agents,
         total_steps=config.training.zoo_training_steps,
@@ -68,10 +69,10 @@ def main() -> None:
         eval_window=config.training.zoo_eval_window,
         device=device,
         seed=config.seed,
+        checkpoint_dir=output_path,
     )
 
-    # Save checkpoints
-    output_path = Path(args.output_dir) / config.name
+    # Final save (redundant but explicit)
     save_zoo_checkpoints(trained_networks, output_path)
     logger.info("Saved %d zoo checkpoints to %s", len(trained_networks), output_path)
 

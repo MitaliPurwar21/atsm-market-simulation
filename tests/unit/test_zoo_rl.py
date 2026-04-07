@@ -33,7 +33,20 @@ class TestZooRLNetwork:
         obs = torch.randn(4, 155)
         logits, price_mean, size_mean, value = net(obs)
 
-        assert logits.shape == (4, 3)  # 3 action types
+        assert logits.shape == (4, 3)  # default 3 action types
+        assert price_mean.shape == (4, 1)
+        assert size_mean.shape == (4, 1)
+        assert value.shape == (4, 1)
+
+    def test_forward_shapes_6_actions(self) -> None:
+        """Forward pass with 6 action types (manipulator) produces correct shapes."""
+        from atsm.agents.zoo.rl_wrapper import ZooRLNetwork
+
+        net = ZooRLNetwork(obs_dim=155, hidden_dim=64, action_types=6)
+        obs = torch.randn(4, 155)
+        logits, price_mean, size_mean, value = net(obs)
+
+        assert logits.shape == (4, 6)
         assert price_mean.shape == (4, 1)
         assert size_mean.shape == (4, 1)
         assert value.shape == (4, 1)
