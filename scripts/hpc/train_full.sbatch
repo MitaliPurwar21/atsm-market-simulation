@@ -27,13 +27,13 @@ module load anaconda3/2025.06
 
 mkdir -p logs
 
-cd /scratch/ig2671/student-teacher
+cd /scratch/at7095/student-teacher
 
-export CONDA_ENVS_PATH=/scratch/ig2671/conda_envs
-export CONDA_PKGS_DIRS=/scratch/ig2671/conda_pkgs
-export PIP_CACHE_DIR=/scratch/ig2671/pip_cache
-export XDG_CACHE_HOME=/scratch/ig2671/.cache
-export TMPDIR=/scratch/ig2671/tmp
+export CONDA_ENVS_PATH=/scratch/at7095/conda_envs
+export CONDA_PKGS_DIRS=/scratch/at7095/conda_pkgs
+export PIP_CACHE_DIR=/scratch/at7095/pip_cache
+export XDG_CACHE_HOME=/scratch/at7095/.cache
+export TMPDIR=/scratch/at7095/tmp
 mkdir -p $TMPDIR $XDG_CACHE_HOME
 
 # Reduce CUDA allocator fragmentation. Prior run (job 5973800) died with
@@ -63,10 +63,10 @@ export ATSM_CHAIN_DEPTH="${ATSM_CHAIN_DEPTH:-0}"
 export ATSM_CHAIN_MAX="${ATSM_CHAIN_MAX:-200}"
 
 eval "$(conda shell.bash hook)"
-conda activate /scratch/ig2671/conda_envs/atsm
+conda activate /scratch/at7095/conda_envs/atsm
 
 # W&B experiment tracking (optional — training continues without it)
-[ -f /scratch/ig2671/.wandb_env ] && source /scratch/ig2671/.wandb_env
+[ -f /scratch/at7095/.wandb_env ] && source /scratch/at7095/.wandb_env
 
 echo "=================================================="
 echo "ATSM Full-Scale Training (Single GPU Job)"
