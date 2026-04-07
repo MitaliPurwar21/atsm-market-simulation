@@ -27,6 +27,7 @@ Source: PLAN Part 3-4, Phase 3 (Weeks 7-9)
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -438,6 +439,359 @@ class ZooEpisodeSimulator:
         )
 
 
+class VectorizedZooSimulator:
+    """Batched GPU simulator for zoo agent training.
+
+    Runs N parallel environments on GPU. All state is torch.Tensor.
+    Eliminates CPU<->GPU transfers that caused <20% GPU utilization
+    on NYU HPC A100 nodes.
+
+    Attributes:
+        batch_size: Number of parallel environments.
+        prices: Current mid-prices for all envs.
+        inventories: Current inventory per env.
+        step_count: Global step counter.
+    """
+
+    def __init__(
+        self,
+        batch_size: int = 1024,
+        initial_price: float = 100.0,
+        tick_size: float = 0.01,
+        drift: float = 0.0001,
+        volatility: float = 0.002,
+        device: torch.device | None = None,
+        seed: int = 42,
+    ) -> None:
+        """Initialize the vectorized simulator.
+
+        Args:
+            batch_size: Number of parallel environments.
+            initial_price: Starting mid-price for all envs.
+            tick_size: Minimum price increment.
+            drift: GBM drift per step.
+            volatility: GBM volatility per step.
+            device: Torch device (should be CUDA for performance).
+            seed: Random seed for reproducibility.
+        """
+        self.batch_size = batch_size
+        self.initial_price = initial_price
+        self.tick_size = tick_size
+        self.drift = drift
+        self.vol = volatility
+        self.device = device or torch.device("cpu")
+        self.seed = seed
+
+        # Set torch generator for reproducibility
+        self._gen = torch.Generator(device=self.device)
+        self._gen.manual_seed(seed)
+
+        # State tensors — all on device
+        self.prices = torch.full(
+            (batch_size,), initial_price, device=self.device, dtype=torch.float32,
+        )
+        self.prev_prices = self.prices.clone()
+        self.price_history = torch.full(
+            (batch_size, 50), initial_price, device=self.device, dtype=torch.float32,
+        )
+        self.volume_history = torch.zeros(
+            batch_size, 50, device=self.device, dtype=torch.float32,
+        )
+        self.return_history = torch.zeros(
+            batch_size, 28, device=self.device, dtype=torch.float32,
+        )
+        self.inventories = torch.zeros(
+            batch_size, device=self.device, dtype=torch.float32,
+        )
+        self.step_count: int = 0
+
+        # Spoof tracking for manipulator
+        self.spoof_counts = torch.zeros(
+            batch_size, device=self.device, dtype=torch.float32,
+        )
+
+        # Rolling fill/cancel ring buffers
+        self.recent_fills = torch.zeros(
+            batch_size, 1000, device=self.device, dtype=torch.float32,
+        )
+        self.recent_cancels = torch.zeros(
+            batch_size, 1000, device=self.device, dtype=torch.float32,
+        )
+        self.ring_ptr: int = 0
+
+        # Hold time tracking
+        self.hold_start_steps = torch.full(
+            (batch_size,), -1.0, device=self.device, dtype=torch.float32,
+        )
+        self.completed_hold_times: list[float] = []
+
+    def reset(self) -> None:
+        """Reset all batch_size environments."""
+        self.prices.fill_(self.initial_price)
+        self.prev_prices.fill_(self.initial_price)
+        self.price_history.fill_(self.initial_price)
+        self.volume_history.zero_()
+        self.return_history.zero_()
+        self.inventories.zero_()
+        self.step_count = 0
+        self.spoof_counts.zero_()
+        self.recent_fills.zero_()
+        self.recent_cancels.zero_()
+        self.ring_ptr = 0
+        self.hold_start_steps.fill_(-1.0)
+        self.completed_hold_times.clear()
+
+    def get_initial_obs(self) -> torch.Tensor:
+        """Build the initial observation tensor for all envs.
+
+        Returns:
+            Observation tensor of shape (batch_size, ZOO_OBS_DIM).
+        """
+        obs = torch.zeros(
+            self.batch_size, ZOO_OBS_DIM, device=self.device, dtype=torch.float32,
+        )
+        spread = self.tick_size * (
+            2.0 + 6.0 * torch.rand(
+                self.batch_size, device=self.device, generator=self._gen,
+            )
+        )
+        for i in range(5):
+            obs[:, i * 2] = self.prices - spread / 2 - i * self.tick_size
+            obs[:, i * 2 + 1] = torch.abs(
+                torch.randn(self.batch_size, device=self.device, generator=self._gen)
+            ) * 10
+            obs[:, 10 + i * 2] = self.prices + spread / 2 + i * self.tick_size
+            obs[:, 10 + i * 2 + 1] = torch.abs(
+                torch.randn(self.batch_size, device=self.device, generator=self._gen)
+            ) * 10
+        obs[:, 20:70] = self.price_history
+        obs[:, 70:120] = self.volume_history
+        obs[:, 120:148] = self.return_history
+        obs[:, 148] = 1.0  # BULL regime
+        return obs
+
+    def step(
+        self,
+        actions: torch.Tensor,
+        agent_type: AgentType,
+        max_inventory: float = 100.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Step all environments in parallel using tensor operations.
+
+        Args:
+            actions: (batch_size, 3) tensor with
+                [action_type, squashed_price, squashed_size].
+                For manipulator: action_type in {0,1,2,3,4,5}.
+            agent_type: Which agent type (affects fill/spoof logic).
+            max_inventory: Maximum inventory for reward scaling.
+
+        Returns:
+            obs: (batch_size, ZOO_OBS_DIM) observations for all envs.
+            rewards: (batch_size,) per-env rewards.
+            metrics: dict of tensors with fill_rate, cancel_rate, etc.
+        """
+        self.step_count += 1
+
+        # --- 1. GBM price update (vectorized) ---
+        z = torch.randn(
+            self.batch_size, device=self.device, generator=self._gen,
+        )
+        self.prev_prices = self.prices.clone()
+        self.prices = self.prices * torch.exp(
+            (self.drift - 0.5 * self.vol ** 2) + self.vol * z
+        )
+        price_change = self.prices - self.prev_prices
+
+        # --- 2. Decode actions ---
+        action_types = actions[:, 0].long()
+
+        # Track previous inventory for hold time
+        prev_inv = self.inventories.clone()
+
+        # --- 3. Fill simulation (vectorized) ---
+        buy_mask = (action_types == 1)
+        sell_mask = (action_types == 2)
+        spoof_mask = (action_types == 3) | (action_types == 4)
+        cancel_mask = (action_types == 5)
+        nothing_mask = (action_types == 0)
+
+        # BUY fill probability: higher when price dropped (favorable for buyer)
+        buy_fill_prob = 0.3 + 0.4 * torch.clamp(
+            -price_change / (self.prices * 0.001 + 1e-8), min=0.0,
+        )
+        buy_fill_prob = torch.clamp(buy_fill_prob, max=0.9)
+        buy_rand = torch.rand(
+            self.batch_size, device=self.device, generator=self._gen,
+        )
+        filled_buy = (buy_rand < buy_fill_prob) & buy_mask
+
+        # SELL fill probability: higher when price rose (favorable for seller)
+        sell_fill_prob = 0.3 + 0.4 * torch.clamp(
+            price_change / (self.prices * 0.001 + 1e-8), min=0.0,
+        )
+        sell_fill_prob = torch.clamp(sell_fill_prob, max=0.9)
+        sell_rand = torch.rand(
+            self.batch_size, device=self.device, generator=self._gen,
+        )
+        filled_sell = (sell_rand < sell_fill_prob) & sell_mask
+
+        # Update inventory
+        self.inventories = (
+            self.inventories
+            + filled_buy.float() * 5.0
+            - filled_sell.float() * 5.0
+        )
+
+        # Spoof tracking (manipulator only)
+        self.spoof_counts = self.spoof_counts + spoof_mask.float()
+
+        # Cancel: record cancels in ring buffer, reset spoof count
+        cancel_with_spoofs = cancel_mask & (self.spoof_counts > 0)
+        self.recent_cancels[:, self.ring_ptr] = cancel_with_spoofs.float()
+        # Reset spoof count on cancel
+        self.spoof_counts = self.spoof_counts * (~cancel_mask).float()
+
+        # --- 4. Update ring buffers ---
+        self.recent_fills[:, self.ring_ptr] = (
+            filled_buy | filled_sell
+        ).float()
+
+        # For non-manipulator: DO_NOTHING counts as a cancel
+        if agent_type != AgentType.MANIPULATOR:
+            self.recent_cancels[:, self.ring_ptr] = nothing_mask.float()
+
+        self.ring_ptr = (self.ring_ptr + 1) % 1000
+
+        # --- 5. Hold time tracking ---
+        # Position just opened
+        just_opened = (torch.abs(self.inventories) > 0) & (self.hold_start_steps < 0)
+        self.hold_start_steps = torch.where(
+            just_opened,
+            torch.tensor(float(self.step_count), device=self.device),
+            self.hold_start_steps,
+        )
+        # Position just closed
+        just_closed = (torch.abs(self.inventories) == 0) & (torch.abs(prev_inv) > 0)
+        if just_closed.any():
+            closed_holds = (
+                float(self.step_count) - self.hold_start_steps[just_closed]
+            )
+            # Move completed holds to CPU list (small, infrequent)
+            self.completed_hold_times.extend(closed_holds.cpu().tolist())
+            # Cap list size
+            if len(self.completed_hold_times) > 2000:
+                self.completed_hold_times = self.completed_hold_times[-2000:]
+
+        # Reset hold start for closed positions
+        self.hold_start_steps = torch.where(
+            torch.abs(self.inventories) == 0,
+            torch.tensor(-1.0, device=self.device),
+            self.hold_start_steps,
+        )
+
+        # --- 6. PnL and rewards (vectorized) ---
+        pnl = self.inventories * price_change * 0.01
+
+        # Compute valid steps for fill/cancel rate
+        valid_steps = torch.tensor(
+            float(min(self.step_count, 1000)), device=self.device,
+        )
+        fill_rate = self.recent_fills.sum(dim=1) / torch.clamp(valid_steps, min=1.0)
+        cancel_rate = self.recent_cancels.sum(dim=1) / torch.clamp(valid_steps, min=1.0)
+
+        # Type-specific reward (vectorized version of compute_zoo_reward)
+        if agent_type == AgentType.MARKET_MAKER:
+            inv_ratio = torch.abs(self.inventories) / max(max_inventory, 1.0)
+            inv_penalty = 0.1 * inv_ratio ** 2
+            fill_bonus = 0.01 * fill_rate
+            rewards = pnl - inv_penalty + fill_bonus
+
+        elif agent_type == AgentType.MOMENTUM:
+            # Trend signal from recent returns
+            trend_signal = self.return_history[:, -10:].mean(dim=1) / max(self.vol, 1e-8)
+            position_sign = torch.sign(self.inventories)
+            alignment = position_sign * trend_signal
+            trend_bonus = 0.05 * torch.clamp(alignment, min=0.0)
+            rewards = pnl + trend_bonus
+
+        elif agent_type == AgentType.MEAN_REVERSION:
+            # Per-env hold time: current step - when position opened (0 if flat)
+            in_position = self.hold_start_steps >= 0
+            per_env_hold = torch.where(
+                in_position,
+                float(self.step_count) - self.hold_start_steps,
+                torch.zeros_like(self.hold_start_steps),
+            )
+            hold_penalty = 0.001 * torch.clamp(per_env_hold - 20.0, min=0.0)
+            rewards = pnl - hold_penalty
+
+        elif agent_type == AgentType.MANIPULATOR:
+            cancel_bonus = 0.02 * cancel_rate
+            rewards = pnl + cancel_bonus
+
+        else:
+            rewards = pnl
+
+        # --- 7. Volume (simulated) ---
+        inv_change = filled_buy.float() * 5.0 + filled_sell.float() * 5.0
+        volume = inv_change + torch.abs(
+            torch.randn(self.batch_size, device=self.device, generator=self._gen)
+        ) * math.sqrt(5.0)
+
+        # --- 8. Update histories (vectorized roll) ---
+        self.price_history = torch.roll(self.price_history, -1, dims=1)
+        self.price_history[:, -1] = self.prices
+        self.volume_history = torch.roll(self.volume_history, -1, dims=1)
+        self.volume_history[:, -1] = volume
+        self.return_history = torch.roll(self.return_history, -1, dims=1)
+        self.return_history[:, -1] = price_change / (self.prev_prices + 1e-8)
+
+        # --- 9. Build observations (vectorized) ---
+        obs = torch.zeros(
+            self.batch_size, ZOO_OBS_DIM, device=self.device, dtype=torch.float32,
+        )
+        spread = self.tick_size * (
+            2.0 + 6.0 * torch.rand(
+                self.batch_size, device=self.device, generator=self._gen,
+            )
+        )
+        for i in range(5):
+            obs[:, i * 2] = self.prices - spread / 2 - i * self.tick_size
+            obs[:, i * 2 + 1] = torch.abs(
+                torch.randn(self.batch_size, device=self.device, generator=self._gen)
+            ) * 10
+            obs[:, 10 + i * 2] = self.prices + spread / 2 + i * self.tick_size
+            obs[:, 10 + i * 2 + 1] = torch.abs(
+                torch.randn(self.batch_size, device=self.device, generator=self._gen)
+            ) * 10
+        obs[:, 20:70] = self.price_history
+        obs[:, 70:120] = self.volume_history
+        obs[:, 120:148] = self.return_history
+        obs[:, 148] = 1.0  # BULL regime
+
+        # --- 10. Metrics ---
+        # Trade frequency ratio (rolling window)
+        baseline_trade_rate = 0.30
+        actual_trade_rate = fill_rate  # fill_rate is already fills / valid_steps
+        trade_frequency_ratio = actual_trade_rate / baseline_trade_rate
+
+        hold_time_avg_scalar = (
+            float(np.mean(self.completed_hold_times))
+            if self.completed_hold_times
+            else 0.0
+        )
+
+        metrics = {
+            "fill_rate": fill_rate,
+            "cancel_rate": cancel_rate,
+            "trade_frequency_ratio": trade_frequency_ratio,
+            "hold_time_avg": torch.tensor(hold_time_avg_scalar, device=self.device),
+            "mean_abs_inventory": torch.abs(self.inventories).mean(),
+        }
+
+        return obs, rewards, metrics
+
+
 def train_zoo_agent(
     agent_type: AgentType,
     config: AgentConfig,
@@ -495,6 +849,268 @@ def train_zoo_agent(
     ).to(device)
     ppo_agent = PPOAgent(network, ppo_config, device)
 
+    max_inv = 100.0
+    if isinstance(config.params, MarketMakerParams):
+        max_inv = float(config.params.max_inventory)
+
+    logger.info(
+        "Training zoo agent %s for up to %d steps (target %d) on %s",
+        agent_type.value, max_steps, total_steps, device,
+    )
+
+    # Select vectorized GPU path or CPU fallback
+    if device.type == "cuda":
+        return _train_zoo_agent_vectorized(
+            agent_type=agent_type,
+            config=config,
+            network=network,
+            ppo_agent=ppo_agent,
+            ppo_config=ppo_config,
+            max_inv=max_inv,
+            total_steps=total_steps,
+            max_steps=max_steps,
+            eval_interval=eval_interval,
+            eval_window=eval_window,
+            device=device,
+            seed=seed,
+        )
+    else:
+        return _train_zoo_agent_cpu(
+            agent_type=agent_type,
+            config=config,
+            network=network,
+            ppo_agent=ppo_agent,
+            ppo_config=ppo_config,
+            max_inv=max_inv,
+            total_steps=total_steps,
+            max_steps=max_steps,
+            eval_interval=eval_interval,
+            eval_window=eval_window,
+            device=device,
+            seed=seed,
+        )
+
+
+def _train_zoo_agent_vectorized(
+    agent_type: AgentType,
+    config: AgentConfig,
+    network: ZooRLNetwork,
+    ppo_agent: PPOAgent,
+    ppo_config: PPOConfig,
+    max_inv: float,
+    total_steps: int,
+    max_steps: int,
+    eval_interval: int,
+    eval_window: int,
+    device: torch.device,
+    seed: int,
+    batch_size: int = 1024,
+) -> tuple[ZooRLNetwork, dict[str, list[float]]]:
+    """GPU-vectorized training loop for zoo agents.
+
+    Runs batch_size parallel envs on GPU. All simulation and network
+    forward passes stay on device — no per-step CPU<->GPU transfers.
+    Transitions are accumulated in GPU tensors and bulk-transferred
+    to the RolloutBuffer only when the rollout is full.
+
+    Args:
+        agent_type: Which agent type to train.
+        config: Agent configuration.
+        network: ZooRLNetwork (already on device).
+        ppo_agent: PPOAgent wrapping the network.
+        ppo_config: PPO hyperparameters.
+        max_inv: Maximum inventory for reward scaling.
+        total_steps: Target training steps.
+        max_steps: Maximum steps before stopping.
+        eval_interval: Steps between convergence checks.
+        eval_window: Unused (metrics come from batch means).
+        device: CUDA device.
+        seed: Random seed.
+        batch_size: Number of parallel environments.
+
+    Returns:
+        Tuple of (trained_network, training_history).
+    """
+    rollout_length = ppo_config.rollout_length
+
+    # Rollout buffer (numpy-backed, filled in bulk)
+    buffer = RolloutBuffer(
+        buffer_size=rollout_length,
+        obs_dim=ZOO_OBS_DIM,
+        action_dim=3,
+    )
+
+    # GPU accumulation tensors
+    gpu_obs = torch.zeros(rollout_length, ZOO_OBS_DIM, device=device)
+    gpu_actions = torch.zeros(rollout_length, 3, device=device)
+    gpu_log_probs = torch.zeros(rollout_length, device=device)
+    gpu_rewards = torch.zeros(rollout_length, device=device)
+    gpu_values = torch.zeros(rollout_length, device=device)
+    gpu_ptr = 0
+
+    # Create vectorized simulator
+    sim = VectorizedZooSimulator(
+        batch_size=batch_size,
+        initial_price=100.0,
+        tick_size=0.01,
+        drift=0.0001,
+        volatility=0.002,
+        device=device,
+        seed=seed,
+    )
+
+    history: dict[str, list[float]] = {"reward": [], "pnl": []}
+    converged = False
+    steps_done = 0
+    episode_length = 1000  # reset all envs every 1000 simulator steps
+
+    # Get initial obs
+    sim.reset()
+    obs = sim.get_initial_obs()  # (batch_size, ZOO_OBS_DIM)
+
+    # Rolling metrics for convergence (scalar, updated per batch)
+    recent_rewards: list[float] = []
+    recent_inventories: list[float] = []
+    recent_fill_rates: list[float] = []
+    recent_cancel_rates: list[float] = []
+
+    while steps_done < max_steps and not converged:
+        # Episode reset every episode_length simulator steps
+        if sim.step_count >= episode_length:
+            sim.reset()
+            obs = sim.get_initial_obs()
+
+        # Batched forward pass — all on GPU
+        with torch.no_grad():
+            actions, log_probs, _, values, _ = network.get_action_and_value(obs)
+
+        # Batched env step — all on GPU
+        next_obs, rewards, metrics = sim.step(actions, agent_type, max_inv)
+
+        # Accumulate into GPU rollout tensors
+        n_to_add = min(batch_size, rollout_length - gpu_ptr)
+        if n_to_add > 0:
+            end = gpu_ptr + n_to_add
+            gpu_obs[gpu_ptr:end] = obs[:n_to_add]
+            gpu_actions[gpu_ptr:end] = actions[:n_to_add]
+            gpu_log_probs[gpu_ptr:end] = log_probs[:n_to_add]
+            gpu_rewards[gpu_ptr:end] = rewards[:n_to_add]
+            gpu_values[gpu_ptr:end] = values.squeeze(-1)[:n_to_add] if values.dim() > 1 else values[:n_to_add]
+            gpu_ptr += n_to_add
+
+        obs = next_obs
+        steps_done += batch_size
+
+        # Track scalar metrics (batch means, cheap)
+        mean_reward = rewards.mean().item()
+        mean_pnl = (sim.inventories * (sim.prices - sim.prev_prices) * 0.01).mean().item()
+        history["reward"].append(mean_reward)
+        history["pnl"].append(mean_pnl)
+        recent_rewards.append(mean_reward)
+        recent_inventories.append(torch.abs(sim.inventories).mean().item())
+        recent_fill_rates.append(metrics["fill_rate"].mean().item())
+        recent_cancel_rates.append(metrics["cancel_rate"].mean().item())
+
+        # Bound rolling windows
+        if len(recent_rewards) > 500:
+            recent_rewards = recent_rewards[-500:]
+            recent_inventories = recent_inventories[-500:]
+            recent_fill_rates = recent_fill_rates[-500:]
+            recent_cancel_rates = recent_cancel_rates[-500:]
+
+        # PPO update when GPU accumulation buffer is full
+        if gpu_ptr >= rollout_length:
+            # Bulk transfer GPU -> CPU numpy
+            buffer.obs[:rollout_length] = gpu_obs.cpu().numpy()
+            buffer.actions[:rollout_length] = gpu_actions.cpu().numpy()
+            buffer.log_probs[:rollout_length] = gpu_log_probs.cpu().numpy()
+            buffer.rewards[:rollout_length] = gpu_rewards.cpu().numpy()
+            buffer.values[:rollout_length] = gpu_values.cpu().numpy()
+            buffer.terminateds[:rollout_length] = 0.0
+            buffer.ptr = rollout_length
+
+            # Bootstrap value for GAE
+            with torch.no_grad():
+                # Use first env's obs as representative
+                last_value = network.get_value(obs[:1]).item()
+
+            buffer.compute_gae(
+                last_value=last_value,
+                last_terminated=False,
+                gamma=ppo_config.gamma,
+                gae_lambda=ppo_config.gae_lambda,
+            )
+            ppo_agent.update(buffer)
+            buffer.reset()
+            gpu_ptr = 0
+
+        # Convergence check
+        if steps_done % eval_interval < batch_size and steps_done > batch_size:
+            hold_time_avg = metrics["hold_time_avg"].item()
+            trade_freq_ratio = metrics["trade_frequency_ratio"].mean().item()
+            eval_metrics = {
+                "mean_abs_inventory": float(np.mean(recent_inventories[-50:])),
+                "max_inventory": max_inv,
+                "fill_rate": float(np.mean(recent_fill_rates[-50:])),
+                "trade_frequency_ratio": trade_freq_ratio,
+                "avg_hold_time": hold_time_avg,
+                "cancel_rate": float(np.mean(recent_cancel_rates[-50:])),
+            }
+            converged, reason = check_convergence(agent_type, eval_metrics)
+            logger.info(
+                "Zoo %s at %d/%d steps (GPU-vec): %s | mean_reward=%.4f",
+                agent_type.value, steps_done, max_steps, reason,
+                float(np.mean(recent_rewards[-50:])),
+            )
+
+    if not converged:
+        logger.warning(
+            "Zoo agent %s did not converge after %d steps — "
+            "using RL policy as-is",
+            agent_type.value, steps_done,
+        )
+
+    logger.info("Zoo %s training complete: %d steps, converged=%s (GPU-vec)",
+                agent_type.value, steps_done, converged)
+
+    return network, history
+
+
+def _train_zoo_agent_cpu(
+    agent_type: AgentType,
+    config: AgentConfig,
+    network: ZooRLNetwork,
+    ppo_agent: PPOAgent,
+    ppo_config: PPOConfig,
+    max_inv: float,
+    total_steps: int,
+    max_steps: int,
+    eval_interval: int,
+    eval_window: int,
+    device: torch.device,
+    seed: int,
+) -> tuple[ZooRLNetwork, dict[str, list[float]]]:
+    """CPU training loop for zoo agents (original numpy simulator).
+
+    Kept as fallback for CPU-only machines and testing.
+
+    Args:
+        agent_type: Which agent type to train.
+        config: Agent configuration.
+        network: ZooRLNetwork (already on device).
+        ppo_agent: PPOAgent wrapping the network.
+        ppo_config: PPO hyperparameters.
+        max_inv: Maximum inventory for reward scaling.
+        total_steps: Target training steps.
+        max_steps: Maximum steps before stopping.
+        eval_interval: Steps between convergence checks.
+        eval_window: Number of episodes for rolling evaluation.
+        device: CPU device.
+        seed: Random seed.
+
+    Returns:
+        Tuple of (trained_network, training_history).
+    """
     # Create the RL zoo agent wrapper for interaction
     agent = RLZooAgent(
         agent_id=0,
@@ -509,7 +1125,7 @@ def train_zoo_agent(
     buffer = RolloutBuffer(
         buffer_size=ppo_config.rollout_length,
         obs_dim=ZOO_OBS_DIM,
-        action_dim=3,  # action_type + squashed_price + squashed_size
+        action_dim=3,
     )
 
     # Create simulator with realistic dynamics
@@ -522,17 +1138,9 @@ def train_zoo_agent(
         agent_type=agent_type,
     )
 
-    # Training history
-    history: dict[str, list[float]] = {
-        "reward": [],
-        "pnl": [],
-    }
-
+    history: dict[str, list[float]] = {"reward": [], "pnl": []}
     converged = False
     steps_done = 0
-    max_inv = 100.0
-    if isinstance(config.params, MarketMakerParams):
-        max_inv = float(config.params.max_inventory)
 
     # Rolling metrics for convergence
     recent_rewards: list[float] = []
@@ -540,15 +1148,9 @@ def train_zoo_agent(
     recent_fill_rates: list[float] = []
     recent_cancel_rates: list[float] = []
 
-    logger.info(
-        "Training zoo agent %s for up to %d steps (target %d)",
-        agent_type.value, max_steps, total_steps,
-    )
-
     agent.reset()
     sim.reset()
 
-    # Reset episode every 1000 steps to prevent price drift
     episode_length = 1000
 
     while steps_done < max_steps and not converged:
@@ -556,17 +1158,14 @@ def train_zoo_agent(
             agent.reset()
             sim.reset()
 
-        # Get environment step from simulator
         (
             obs, pnl_delta, inventory, fill_rate, cancel_rate,
             hold_time_avg, trend_signal, trade_frequency_ratio,
         ) = sim.step(agent)
 
-        # Agent observes and acts
         agent.observe(obs)
         agent.act()
 
-        # Compute type-specific reward
         reward = compute_zoo_reward(
             agent_type=agent_type,
             pnl_delta=pnl_delta,
@@ -579,7 +1178,6 @@ def train_zoo_agent(
             position_sign=float(np.sign(inventory)),
         )
 
-        # Store in buffer (using the POST-squash action from the agent)
         if agent._last_obs is not None and agent._last_action is not None:
             buffer.add(
                 obs=agent._last_obs,
@@ -598,14 +1196,12 @@ def train_zoo_agent(
         recent_fill_rates.append(fill_rate)
         recent_cancel_rates.append(cancel_rate)
 
-        # Keep rolling windows bounded
         if len(recent_rewards) > eval_window * 10:
             recent_rewards = recent_rewards[-eval_window * 10:]
             recent_inventories = recent_inventories[-eval_window * 10:]
             recent_fill_rates = recent_fill_rates[-eval_window * 10:]
             recent_cancel_rates = recent_cancel_rates[-eval_window * 10:]
 
-        # PPO update when buffer full
         if buffer.ptr >= ppo_config.rollout_length:
             with torch.no_grad():
                 last_obs = torch.tensor(
@@ -622,7 +1218,6 @@ def train_zoo_agent(
             ppo_agent.update(buffer)
             buffer.reset()
 
-        # Convergence check at every eval_interval (no minimum gate)
         if steps_done % eval_interval == 0 and steps_done > 0:
             eval_metrics = {
                 "mean_abs_inventory": float(np.mean(recent_inventories[-eval_window:])),
