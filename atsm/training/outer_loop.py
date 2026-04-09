@@ -33,6 +33,7 @@ from atsm.agents.teacher.config_validator import (
     validate_teacher_config,
 )
 from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
+from atsm.agents.teacher.curriculum_embedder import CurriculumEmbedder
 from atsm.agents.teacher.reward import TeacherRewardCalculator
 from atsm.core.constants import (
     BLEND_INCREMENT,
@@ -257,6 +258,9 @@ def train_outer_loop(
             collapse_patience=teacher_config.collapse_patience,
         )
     teacher_reward_calc = TeacherRewardCalculator(**teacher_reward_kwargs)
+    # Create curriculum embedder (trained with teacher)
+    curriculum_embedder = CurriculumEmbedder(input_dim=27, output_dim=64).to(device)
+    
 
     # Teacher rollout buffer (collects teacher experiences for PPO update)
     teacher_buffer: RolloutBuffer | None = None
@@ -437,7 +441,9 @@ def train_outer_loop(
                 per_agent_diff[at_idx] = float(np.mean(at_sharpes[-50:]))
 
         teacher_obs = _build_teacher_observation(
-            sharpe_history=student_sharpe_history,
+        device=device,
+        curriculum_embedder=curriculum_embedder,
+        sharpe_history=student_sharpe_history,
             training_progress=training_progress,
             sortino_history=student_sortino_history,
             drawdown_history=student_drawdown_history,
@@ -749,6 +755,8 @@ def train_outer_loop(
 
 
 def _build_teacher_observation(
+    device: torch.device,
+    curriculum_embedder: CurriculumEmbedder,
     sharpe_history: list[float],
     training_progress: float,
     sortino_history: list[float] | None = None,
@@ -806,16 +814,12 @@ def _build_teacher_observation(
 
     # Curriculum embedding: simple PCA-like compression of recent configs
     if config_history and len(config_history) >= 2:
-        config_matrix = np.array(config_history[-20:])
-        # Flatten statistics of recent configs into 64-dim embedding
-        mean_cfg = config_matrix.mean(axis=0)
-        std_cfg = config_matrix.std(axis=0)
-        combined = np.concatenate([mean_cfg, std_cfg])
-        # Truncate or pad to 64 dims
-        if len(combined) >= 64:
-            obs.curriculum_embedding[:] = combined[:64]
-        else:
-            obs.curriculum_embedding[:len(combined)] = combined
+        # Use last 10 configs (not 20) and embed with trained MLP
+        recent_configs = config_history[-10:]
+        config_tensor = torch.tensor(recent_configs, dtype=torch.float32, device=device)
+        with torch.no_grad():
+            embedding = curriculum_embedder(config_tensor).cpu().numpy()
+        obs.curriculum_embedding[:] = embedding
 
     return obs
 

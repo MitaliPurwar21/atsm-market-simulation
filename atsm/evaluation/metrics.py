@@ -69,7 +69,7 @@ def annualized_sortino(returns: NDArray, mar: float = SORTINO_MAR) -> float:
     if len(returns) < 2:
         return 0.0
     downside = np.minimum(returns - mar, 0.0)
-    downside_std = float(np.sqrt(np.sum(downside ** 2) / (len(returns) - 1)))
+    downside_std = float(np.sqrt(np.sum(downside ** 2) / len(returns)))
     if downside_std == 0.0:
         return 0.0
     mean_r = float(np.mean(returns)) - mar

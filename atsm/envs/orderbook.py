@@ -325,6 +325,19 @@ class OrderBook:
         """
         return list(self._event_log)
 
+
+    def get_last_trade_price(self) -> float | None:
+        """Get the price of the most recent trade, or None if no trades.
+        
+        Returns:
+            Price of the last trade, or None if no trades have occurred.
+        """
+        # Scan event log in reverse for the most recent trade
+        for event in reversed(self._event_log):
+            if event.event_type == "trade":
+                return event.price
+        return None
+
     def set_timestamp(self, timestamp: Timestamp) -> None:
         """Set the current timestamp for event logging.
 

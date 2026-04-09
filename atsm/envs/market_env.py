@@ -845,7 +845,9 @@ class MultiAssetMarketEnv(gym.Env):
             if mid is not None:
                 mid_prices[i] = mid
             else:
-                mid_prices[i] = fundamental_prices[i]
+                # Try last trade price first, fall back to fundamental
+                last_trade = self._order_books[i].get_last_trade_price()
+                mid_prices[i] = last_trade if last_trade is not None else fundamental_prices[i]
         return mid_prices
 
     def _compute_current_weights(
