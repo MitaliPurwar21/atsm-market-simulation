@@ -106,15 +106,9 @@ def train_student(
                 )
 
             action_np = action.cpu().numpy().squeeze(0)
-            next_obs, _env_reward, terminated, truncated, info = env.step(action_np)
-
-            # Compute student reward using DSR module
-            current_weights = action_np  # action IS the portfolio weights
-            prev_value = reward_calc.prev_value  # capture before compute() overwrites
-            reward, _reward_info = reward_calc.compute(
-                portfolio_value=info["portfolio_value"],
-                current_weights=current_weights,
-            )
+            next_obs, reward, terminated, truncated, info = env.step(action_np)
+            # Use env reward directly (already includes DSR + turnover + drawdown)
+            # No need for duplicate RewardCalculator
 
             episode_return += reward
             episode_length += 1

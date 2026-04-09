@@ -356,9 +356,9 @@ class MultiAssetMarketEnv(gym.Env):
         self._prev_weights = current_weights
 
         # --- Step 8: Update history and build observation ---
-        # Use fundamental prices for history (carries GBM signal).
-        # Book mids are used for portfolio valuation and order placement.
-        self._update_histories(new_prices, all_trades)
+        # Use market mid prices for history (aligns with valuation & execution).
+        mid_prices = self._get_mid_prices(new_prices)
+        self._update_histories(mid_prices, all_trades)
         obs = self._build_observation()
 
         # Episode termination
