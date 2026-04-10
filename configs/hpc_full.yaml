@@ -52,7 +52,7 @@ student:
 
   # --- Imitation pre-training ---
   imitation_pretrain: true
-  imitation_lr: 0.0005
+  imitation_lr: 0.0002
   imitation_epochs: 300         # strong init without expert lock-in
   imitation_batch_size: 1024
 
@@ -134,8 +134,8 @@ ppo:
 training:
   total_student_steps: 75000000      # 30K iters × 2500 steps
   outer_iterations: 30000            # teacher fully converges
-  zoo_training_steps: 2000000
-  zoo_max_steps: 2500000
+  zoo_training_steps: 5000000
+  zoo_max_steps: 6000000
   zoo_eval_interval: 200000
   zoo_eval_window: 100
   checkpoint_every: 200              # tighter for 30K run (~150 checkpoints)

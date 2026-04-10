@@ -533,6 +533,7 @@ def _run_student_episode(
     episode_return = 0.0
     step_returns: list[float] = []
     last_terminated = False
+    bootstrap_obs = obs_np  # updated on break; fallback if loop ends naturally
 
     for _step in range(env.config.episode_length):
         obs_tensor = torch.tensor(obs_np, dtype=torch.float32, device=device).unsqueeze(
@@ -585,9 +586,13 @@ def _run_student_episode(
         last_terminated = terminated
 
         if terminated or truncated:
+            # Save next_obs for bootstrap BEFORE breaking — obs_np is the
+            # pre-step observation; the bootstrap needs V(s') = V(next_obs).
+            bootstrap_obs = next_obs
             break
 
         obs_np = next_obs
+        bootstrap_obs = next_obs  # keep in sync for natural loop exit
 
     # Bootstrap and PPO update
     if last_terminated:
@@ -595,7 +600,7 @@ def _run_student_episode(
     else:
         with torch.no_grad():
             last_obs = torch.tensor(
-                obs_np, dtype=torch.float32, device=device
+                bootstrap_obs, dtype=torch.float32, device=device
             ).unsqueeze(0)
             last_value = network.get_value(last_obs, lstm_state).item()
 

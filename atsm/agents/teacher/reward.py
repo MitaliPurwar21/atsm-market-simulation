@@ -50,11 +50,13 @@ class WelfordNormalizer:
     def __init__(self) -> None:
         """Initialize with no observations."""
         self.mean: float = 0.0
-        self.var: float = 0.0  # Welford M2 starts at 0
+        self._m2: float = 0.0  # Welford's running sum of squared deviations
         self.count: float = 0.0
 
     def update(self, value: float) -> None:
         """Update running statistics with a new observation.
+
+        Uses Welford's online algorithm to track mean and M2.
 
         Args:
             value: New raw reward component value.
@@ -63,10 +65,12 @@ class WelfordNormalizer:
         delta = value - self.mean
         self.mean += delta / self.count
         delta2 = value - self.mean
-        self.var += (delta * delta2 - self.var) / self.count
+        self._m2 += delta * delta2
 
     def normalize(self, value: float) -> float:
         """Normalize a value using running statistics.
+
+        Uses Bessel-corrected sample variance (n-1 denominator).
 
         Args:
             value: Raw reward component value.
@@ -74,7 +78,10 @@ class WelfordNormalizer:
         Returns:
             Normalized value: (value - mean) / max(sqrt(var), clamp).
         """
-        std = max(math.sqrt(max(self.var, 0.0)), REWARD_NORMALIZATION_CLAMP)
+        if self.count < 2:
+            return 0.0
+        var = self._m2 / (self.count - 1)
+        std = max(math.sqrt(max(var, 0.0)), REWARD_NORMALIZATION_CLAMP)
         return (value - self.mean) / std
 
 

@@ -688,7 +688,8 @@ OPPONENT_FEATURES_DIM: int = 4
 # Full observation dimensions
 NUM_ASSETS: int = 5
 INVENTORY_DIM: int = 1  # normalized inventory feature
-ZOO_OBS_DIM: int = PER_ASSET_DIM + 3 + OPPONENT_FEATURES_DIM + INVENTORY_DIM  # 148 + 3 + 4 + 1 = 156
+SPOOF_COUNT_DIM: int = 1  # normalized active spoof count (manipulator needs this to learn CANCEL timing)
+ZOO_OBS_DIM: int = PER_ASSET_DIM + 3 + OPPONENT_FEATURES_DIM + INVENTORY_DIM + SPOOF_COUNT_DIM  # 148 + 3 + 4 + 1 + 1 = 157
 STUDENT_OBS_DIM: int = (
     NUM_ASSETS * PER_ASSET_DIM + GLOBAL_FEATURES_DIM + OPPONENT_FEATURES_DIM
 )  # 5*148 + 25 + 4 = 769

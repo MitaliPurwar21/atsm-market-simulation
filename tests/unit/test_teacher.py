@@ -240,18 +240,19 @@ class TestTeacherReward:
         assert calc.burn_in_complete
 
     def test_welford_normalizer(self) -> None:
-        """Welford normalizer should track mean and variance correctly."""
+        """Welford normalizer should track mean and sample variance correctly."""
         norm = WelfordNormalizer()
         values = [1.0, 2.0, 3.0, 4.0, 5.0]
         for v in values:
             norm.update(v)
 
         assert norm.mean == pytest.approx(3.0, abs=0.01)
-        assert norm.var == pytest.approx(2.0, abs=0.1)  # population variance
+        # M2 = sum((x - mean)^2) = 10.0; sample var = M2/(n-1) = 2.5
+        assert norm._m2 == pytest.approx(10.0, abs=0.1)
 
-        # Normalize: (5 - 3) / sqrt(2) ≈ 1.414
+        # Normalize: (5 - 3) / sqrt(2.5) ≈ 1.265
         normalized = norm.normalize(5.0)
-        assert normalized == pytest.approx(2.0 / math.sqrt(2.0), abs=0.1)
+        assert normalized == pytest.approx(2.0 / math.sqrt(2.5), abs=0.1)
 
     def test_collapse_detection(self) -> None:
         """Low entropy for too long should trigger entropy increase."""

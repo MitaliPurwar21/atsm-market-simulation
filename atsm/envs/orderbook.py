@@ -183,6 +183,27 @@ class OrderBook:
         if order_id not in self._order_index:
             return False
 
+        # Invariant: _order_index and _order_side must always be in sync.
+        # If they diverge, a caller submitted an order ID that collided
+        # with the book's internal namespace — purge from all structures.
+        if order_id not in self._order_side:
+            phantom = self._order_index.pop(order_id)
+            # Remove ghost order from price-level deques (side unknown)
+            for book_side in (self._bids, self._asks):
+                for key in list(book_side.keys()):
+                    if key in book_side:
+                        book_side[key] = deque(
+                            o for o in book_side[key] if o.order_id != order_id
+                        )
+                        if not book_side[key]:
+                            del book_side[key]
+            logger.error(
+                "Order ID namespace collision: order_id=%d, agent=%d. "
+                "Check agent ID offset configuration.",
+                order_id, phantom.agent_id,
+            )
+            return False
+
         order = self._order_index[order_id]
         side = self._order_side[order_id]
 
@@ -607,12 +628,12 @@ class OrderBook:
             # Update or remove resting order
             new_resting_qty = resting.quantity - fill_qty
             if new_resting_qty <= 1e-12:
-                # Fully filled: remove from level and index
+                # Fully filled: remove from level and both index dicts.
+                # Unguarded — these dicts must always be in sync; a KeyError
+                # here exposes a real bug (e.g. order ID namespace collision).
                 level.popleft()
-                if resting.order_id in self._order_index:
-                    del self._order_index[resting.order_id]
-                if resting.order_id in self._order_side:
-                    del self._order_side[resting.order_id]
+                del self._order_index[resting.order_id]
+                del self._order_side[resting.order_id]
             else:
                 # Partially filled: update quantity in place
                 updated = Order(

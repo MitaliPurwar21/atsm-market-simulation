@@ -231,7 +231,11 @@ def train_behavioral_cloning(
 
             optimizer.zero_grad()
             logits, _, _ = network(batch_obs)
-            predicted_weights = torch.softmax(logits, dim=-1)
+            # Use the Dirichlet mean (concentration / sum) — same transform
+            # PPO uses at inference (softplus + 1.0). Training with softmax
+            # would misalign the BC warm start with the PPO distribution.
+            concentration = torch.nn.functional.softplus(logits) + 1.0
+            predicted_weights = concentration / concentration.sum(dim=-1, keepdim=True)
             loss = loss_fn(predicted_weights, batch_targets)
             loss.backward()
             optimizer.step()
@@ -244,7 +248,8 @@ def train_behavioral_cloning(
         network.eval()
         with torch.no_grad():
             val_logits, _, _ = network(val_obs)
-            val_predicted = torch.softmax(val_logits, dim=-1)
+            val_conc = torch.nn.functional.softplus(val_logits) + 1.0
+            val_predicted = val_conc / val_conc.sum(dim=-1, keepdim=True)
             val_loss = loss_fn(val_predicted, val_targets).item()
 
         history.append({"train_loss": train_loss, "val_loss": val_loss})

@@ -440,6 +440,8 @@ class ZooEpisodeSimulator:
         # Inventory feature (normalized to [-1, 1])
         max_inv = 100.0  # default max inventory for normalization
         obs[155] = agent.inventory / max(max_inv, 1.0)
+        # Spoof count feature (normalized) — mirrors GPU path
+        obs[156] = self._spoof_count / 10.0
 
         # Fix 1: Metrics from rolling windows (not cumulative)
         fill_rate = sum(self._recent_fills) / max(len(self._recent_fills), 1)
@@ -893,6 +895,11 @@ class VectorizedZooSimulator:
         obs[:, 148] = 1.0  # BULL regime
         # Inventory feature (normalized to [-1, 1])
         obs[:, 155] = self.inventories / max(max_inventory, 1.0)
+        # Spoof count feature (normalized) — manipulator needs this to learn
+        # WHEN to cancel (only cancel when spoofs are active). Without it,
+        # the agent is blind to its own spoof state and cannot learn the
+        # SPOOF→CANCEL sequence.
+        obs[:, 156] = self.spoof_counts / 10.0  # normalize by typical max spoofs
 
         # --- 10. Metrics ---
         # Trade frequency ratio (rolling window)
@@ -980,6 +987,19 @@ def train_zoo_agent(
         network = ZooRLNetwork(
             obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
         ).to(device)
+    # Manipulator needs higher exploration (entropy_coeff=0.05) to discover
+    # the SPOOF→CANCEL sequence across 6 action types. Without this, the
+    # policy collapses to BUY/SELL for immediate PnL and never reaches the
+    # +0.50 cancel-with-spoofs reward.
+    if agent_type == AgentType.MANIPULATOR and ppo_config.entropy_coeff < 0.05:
+        from dataclasses import replace
+        logger.warning(
+            "Overriding entropy_coeff %.4f → 0.05 for manipulator "
+            "(6-action space needs higher exploration)",
+            ppo_config.entropy_coeff,
+        )
+        ppo_config = replace(ppo_config, entropy_coeff=0.05)
+
     ppo_agent = PPOAgent(network, ppo_config, device)
 
     max_inv = 100.0
@@ -1155,6 +1175,13 @@ def _train_zoo_agent_vectorized(
                 last_gae = torch.tensor(0.0, device=device)
                 for t in reversed(range(rollout_length)):
                     next_val = last_val if t == rollout_length - 1 else gpu_values[t + 1]
+                    # Zero GAE at episode boundaries — step t is the last
+                    # step of an episode if (t+1) is a multiple of episode_length.
+                    # Without this, ~2.3% of gradients are corrupted by stale
+                    # bootstrap values from the previous episode.
+                    if (t + 1) % episode_length == 0 and t < rollout_length - 1:
+                        last_gae = torch.tensor(0.0, device=device)
+                        next_val = network.get_value(gpu_obs[t + 1:t + 2]).squeeze()
                     delta = gpu_rewards[t] + ppo_config.gamma * next_val - gpu_values[t]
                     last_gae = delta + ppo_config.gamma * ppo_config.gae_lambda * last_gae
                     advantages[t] = last_gae
@@ -1322,14 +1349,30 @@ def _train_zoo_agent_cpu(
             current_hold_time, trend_signal, trade_frequency_ratio,
         ) = sim.step(agent)
 
+        # Capture the action that DROVE this step's fills BEFORE agent.act()
+        # overwrites _last_action. sim.step() used this action internally;
+        # the reward must match the same action for correct credit assignment.
+        _prev_action = agent._last_action
+
         agent.observe(obs)
         agent.act()
 
-        # Extract price offset for MM tight-quote bonus
+        # Extract per-type reward features from the action that drove this step
         _price_offset = 0.0
-        if agent_type == AgentType.MARKET_MAKER and agent._last_action is not None:
-            a = agent._last_action.cpu().numpy().squeeze(0)
-            _price_offset = (abs(float(a[0])) + abs(float(a[1]))) / 2.0 * 5.0
+        _did_spoof = False
+        _did_cancel_ws = False
+        if _prev_action is not None:
+            a = _prev_action.cpu().numpy().squeeze(0)
+            act_type = int(a[0])
+            if agent_type == AgentType.MARKET_MAKER:
+                _price_offset = (abs(float(a[0])) + abs(float(a[1]))) / 2.0 * 5.0
+            elif agent_type == AgentType.MANIPULATOR:
+                _did_spoof = act_type in (3, 4)
+                _did_cancel_ws = (
+                    act_type == 5
+                    and len(sim._recent_cancels) > 0
+                    and sim._recent_cancels[-1]
+                )
 
         reward = compute_zoo_reward(
             agent_type=agent_type,
@@ -1342,6 +1385,8 @@ def _train_zoo_agent_cpu(
             trend_signal=trend_signal,
             position_sign=float(np.sign(inventory)),
             price_offset=_price_offset,
+            did_cancel_with_spoofs=_did_cancel_ws,
+            did_spoof=_did_spoof,
         )
 
         if agent._last_obs is not None and agent._last_action is not None:

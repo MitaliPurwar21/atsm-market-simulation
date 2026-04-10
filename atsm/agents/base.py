@@ -116,8 +116,10 @@ class BaseZooAgent(BaseAgent):
         # Outstanding order tracking for cancel_orders()
         self._outstanding_orders: deque[OrderID] = deque()
 
-        # Order ID counter (assigned externally or auto-incremented)
-        self._next_order_id: int = agent_id * 10_000
+        # Order ID counter — offset well above any order book-generated ID
+        # to prevent namespace collision with seed orders (IDs 0–99).
+        # Each agent gets a 100K-ID block starting at 10M.
+        self._next_order_id: int = 10_000_000 + agent_id * 100_000
 
         # Step counter
         self._step: int = 0
@@ -164,6 +166,10 @@ class BaseZooAgent(BaseAgent):
         self.inventory = 0.0
         self._cash = 0.0
         self._outstanding_orders.clear()
+        # Reset order ID counter to block base — order book clears on reset
+        # so recycled IDs are safe, and this prevents block exhaustion after
+        # ~8 episodes (100K IDs / ~12.5K per episode).
+        self._next_order_id = 10_000_000 + self.agent_id * 100_000
         self._step = 0
         self._on_reset()
 
@@ -344,9 +350,9 @@ class BaseZooAgent(BaseAgent):
         recent = prices[-min(window + 1, len(prices)) :]
         safe_prices = np.where(recent > 0, recent, 1.0)
         log_returns = np.diff(np.log(safe_prices))
-        if len(log_returns) == 0:
+        if len(log_returns) < 2:
             return 0.0
-        return float(np.std(log_returns))
+        return float(np.std(log_returns, ddof=1))
 
     def _compute_rolling_mean(
         self, values: NDArray[np.float64], window: int = 50

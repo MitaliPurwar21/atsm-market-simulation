@@ -38,6 +38,10 @@ SYSTEM_AGENT_ID: int = -1
 # ===========================================================================
 
 # Discrete time step for GBM simulation.
+# Each step represents one abstract trading period. With volatility ~0.002
+# per step and sqrt(252) annualization, this is calibrated to daily-scale
+# dynamics. episode_length=2500 thus spans ~10 trading years, giving the
+# student multiple regime cycles (bull/bear/crisis) to learn from.
 # Source: PLAN Part 3, line 183; standard GBM discretization
 GBM_DT: float = 1.0
 
@@ -192,7 +196,9 @@ BLEND_INCREMENT: float = 0.05  # per-episode increase toward full teacher contro
 # ===========================================================================
 # Source: PLAN Part 9, lines 738-820
 
-ANNUALIZATION_FACTOR: float = math.sqrt(252)  # sqrt(trading days per year)
+# Annualize per-step Sharpe: multiply by sqrt(steps_per_year).
+# With GBM_DT=1.0 calibrated to daily scale, 252 steps = 1 trading year.
+ANNUALIZATION_FACTOR: float = math.sqrt(252)
 RISK_FREE_RATE: float = 0.0  # zero in simulation; document in paper
 SORTINO_MAR: float = 0.0  # Minimum Acceptable Return for Sortino
 

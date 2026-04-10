@@ -299,12 +299,12 @@ def compute_evaluation_summary(
 
     return {
         "sharpe_mean": float(np.mean(sharpes)),
-        "sharpe_std": float(np.std(sharpes)),
+        "sharpe_std": float(np.std(sharpes, ddof=1)),
         "sortino_mean": float(np.mean(sortinos)),
-        "sortino_std": float(np.std(sortinos)),
+        "sortino_std": float(np.std(sortinos, ddof=1)),
         "max_drawdown_mean": float(np.mean(drawdowns)),
-        "max_drawdown_std": float(np.std(drawdowns)),
+        "max_drawdown_std": float(np.std(drawdowns, ddof=1)),
         "total_return_mean": float(np.mean(returns)),
-        "total_return_std": float(np.std(returns)),
+        "total_return_std": float(np.std(returns, ddof=1)),
         "win_rate": float(np.mean(wins)),
     }
