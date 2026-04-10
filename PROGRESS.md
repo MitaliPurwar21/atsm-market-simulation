@@ -57,7 +57,7 @@ Aadi built the original system independently:
 - Teacher wins: Normal market, Liquidity withdrawal, Regime cycling, Flash crash, Adversarial targeting, Institutional whale
 - No-Teacher wins: Herding crash, Manipulation heavy, Correlated crash, Correlation breakdown
 
-Note: these results are from pre-bugfix code — need reconfirmation with fixed code.
+Note: these results are from pre-bugfix code — need reconfirmation with fixed code on HPC.
 
 ---
 
@@ -125,15 +125,21 @@ Teammate code review found 11 bugs. All 9 critical/high fixed:
 - Smoke test: Sharpe 0.196, 5 iterations ✅
 - Default training (bugfixed): Sharpe -0.227, 5000 iterations, 6.9 hours ✅
 
-**New bug found (Session 9):** The -0.227 run had `warmup=True` for all 5000 iterations. Warmup means teacher is completely idle — student trains on fixed easy config only, teacher network never updates. Exit condition was rolling 20-iter Sharpe > 0.2, but student average was -0.227 so it never triggered. The "with teacher" run was functionally identical to "no teacher". The core paper contribution was never actually being tested.
+**Warmup deadlock bug found and fixed (Session 9):**
 
-**Fixes applied (Session 9):**
+The -0.227 run had `warmup=True` for all 5000 iterations. During warmup the teacher is completely idle — student trains on fixed easy config only (2 market makers, 3 noise traders, low vol, no shocks), teacher network never updates. Exit condition was rolling 20-iter Sharpe > 0.2, but student average was -0.227 so it never triggered. The "with teacher" run was functionally identical to "no teacher". The core paper contribution was never actually being tested.
 
-10. ✅ `outer_loop.py` + `configs/default.yaml` — lowered `warmup_sharpe_threshold` from 0.2 to 0.0 (exit warmup when student isn't actively losing on average — calibrated to where student actually is)
-11. ✅ `outer_loop.py` — added `warmup_max_iters` hard cap: warmup force-exits after 500 iters regardless of Sharpe, preventing silent deadlock
+10. ✅ `outer_loop.py` + `configs/default.yaml` — lowered `warmup_sharpe_threshold` from 0.2 to 0.0
+11. ✅ `outer_loop.py` — added `warmup_max_iters` hard cap: force-exits warmup after 500 iters regardless of Sharpe
 12. ✅ `atsm/core/types.py` — added `warmup_max_iters: int = 500` field to `TeacherConfig` dataclass
 
-**Currently running:** Teacher training with warmup fixed (PID 1220, started Apr 10 ~13:29)
+**Warmup fix confirmed working:** Test run showed warmup exited at iter 19 (rolling Sharpe=0.288), blend ramped 0→1 by iter 40, teacher fully active from iter ~40 onward. Log label `warmup=True` means warmup_complete=True (confusing but correct).
+
+**Mac memory issue (Session 9):**
+
+After warmup exits, teacher generates large populations (up to 48 agents vs 8 during warmup). Mac 16GB RAM ran out (~26MB free), causing iteration time to degrade from ~2min to 2 hours per 10 iters due to swap. Run killed at iter ~270.
+
+**Decision: All full training runs to be done on HPC (NYU Greene cluster).** Mac is for smoke tests and debugging only. HPC access pending.
 
 ---
 
@@ -142,8 +148,8 @@ Teammate code review found 11 bugs. All 9 critical/high fixed:
 | Run | Config | Iters | Sharpe | Time | Status |
 |---|---|---|---|---|---|
 | Smoke | smoke.yaml | 5 | 0.196 | 13s | ✅ Done |
-| Default (buggy) | default.yaml | 5000 | -0.227 | 6.9h | ✅ Done |
-| Default (warmup fixed) | default.yaml | 5000 | pending | ~7h | 🔄 Running |
+| Default (buggy, warmup never exited) | default.yaml | 5000 | -0.227 | 6.9h | ✅ Done |
+| Default (warmup fixed, Mac OOM) | default.yaml | ~270 | n/a | killed | ❌ Killed |
 | HPC full | hpc_full.yaml | ? | ? | killed | ❌ Incomplete |
 | Zoo RL | zoo_training | 500K/agent | none converged | ~2h | ✅ Done |
 
@@ -151,16 +157,17 @@ Teammate code review found 11 bugs. All 9 critical/high fixed:
 
 ## What Needs to Be Done (In Order)
 
-1. 🔄 **Teacher training (warmup fixed)** — running now (`tail -f training_teacher.log`)
-2. ⬜ **No-teacher baseline:** `WANDB_MODE=offline PYTHONPATH=. nohup python3 scripts/train.py --config configs/ablation_no_teacher.yaml > training_no_teacher.log 2>&1 &`
-3. ⬜ **Compare results** — teacher vs no-teacher is the core paper contribution; expect warmup to exit ~iter 500 and teacher actively improving student after that
-4. ⬜ **Run 5 seeds** (42, 123, 456, 789, 1024) for statistical significance
-5. ⬜ **Full evaluation:** `WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/default.yaml --checkpoint checkpoints/atsm-default/final.pt`
-6. ⬜ **Statistical tests** — Welch t-test, Cohen's d, PyMC
-7. ⬜ **Generate 8 paper figures:** `PYTHONPATH=. python3 scripts/visualize.py`
-8. ⬜ **Real data validation** (Binance BTC/ETH/SOL/BNB/ADA)
-9. ⬜ **SHAP + 5 ablations**
-10. ⬜ **Write paper** (target ICAIF, June deadline)
+1. ⬜ **Get HPC access** (NYU Greene) — all real training runs go here
+2. ⬜ **Teacher training on HPC:** `sbatch scripts/hpc/train.sh --config configs/hpc_full.yaml`
+3. ⬜ **No-teacher baseline on HPC:** `sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml`
+4. ⬜ **Compare results** — teacher vs no-teacher is the core paper contribution
+5. ⬜ **Run 5 seeds** (42, 123, 456, 789, 1024) for statistical significance
+6. ⬜ **Full evaluation:** `WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/hpc_full.yaml --checkpoint checkpoints/atsm-hpc-full/final.pt`
+7. ⬜ **Statistical tests** — Welch t-test, Cohen's d, PyMC
+8. ⬜ **Generate 8 paper figures:** `PYTHONPATH=. python3 scripts/visualize.py`
+9. ⬜ **Real data validation** (Binance BTC/ETH/SOL/BNB/ADA)
+10. ⬜ **SHAP + 5 ablations**
+11. ⬜ **Write paper** (target ICAIF, June deadline)
 
 ---
 
@@ -173,10 +180,11 @@ Teammate code review found 11 bugs. All 9 critical/high fixed:
 - Sortino MAR=0, population divisor (n not n-1) — document in paper
 - All figures: matplotlib/seaborn only, never plotly
 - Cite: Toth/Almgren 2005 for market impact, NOT Almgren & Chriss 2001
+- Mac is for smoke tests only — all paper results from HPC (episode_length=2500, full agent counts)
 
 ---
 
-## Key Numbers for the Paper (Pre-bugfix, needs reconfirmation)
+## Key Numbers for the Paper (Pre-bugfix, needs reconfirmation on HPC)
 
 - Teacher beats no-teacher: 6/10 scenarios
 - Best Sharpe achieved: 2.37
@@ -195,12 +203,13 @@ atsm/core/constants.py              — All constants including WARMUP_SHARPE_TH
 atsm/agents/zoo/rl_wrapper.py       — Zoo RL v2
 atsm/agents/student/transformer.py  — Student network
 atsm/agents/teacher/ppo_teacher.py  — Teacher network
-atsm/training/outer_loop.py         — Main training loop
+atsm/training/outer_loop.py         — Main training loop (warmup fix applied)
 scripts/train.py                    — Training CLI
-configs/default.yaml                — Main config (warmup fixed)
+scripts/hpc/                        — SLURM scripts for HPC
+configs/default.yaml                — Mac debug config (warmup fixed)
+configs/hpc_full.yaml               — HPC full config (episode_length=2500)
 configs/ablation_no_teacher.yaml    — No-teacher baseline
-checkpoints/atsm-default/final.pt   — Latest checkpoint (buggy run)
-training_teacher.log                — Current run log
+checkpoints/atsm-default/final.pt   — Latest checkpoint (buggy run, not for paper)
 ```
 
 ---
@@ -214,20 +223,18 @@ source venv/bin/activate
 # Run tests
 PYTHONPATH=. python3 -m pytest tests/ -q
 
-# Smoke test
+# Smoke test (Mac only)
 WANDB_MODE=offline PYTHONPATH=. python3 scripts/train.py --config configs/smoke.yaml
 
-# Full training with teacher (warmup fixed)
-WANDB_MODE=offline PYTHONPATH=. nohup python3 scripts/train.py --config configs/default.yaml > training_teacher.log 2>&1 &
+# Full training — HPC only
+sbatch scripts/hpc/train.sh --config configs/hpc_full.yaml
+sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml
 
-# No-teacher baseline
-WANDB_MODE=offline PYTHONPATH=. nohup python3 scripts/train.py --config configs/ablation_no_teacher.yaml > training_no_teacher.log 2>&1 &
-
-# Check progress
+# Check progress (Mac debug runs)
 tail -f training_teacher.log
 
 # Evaluate
-WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/default.yaml --checkpoint checkpoints/atsm-default/final.pt
+WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/hpc_full.yaml --checkpoint checkpoints/atsm-hpc-full/final.pt
 
 # Visualize
 PYTHONPATH=. python3 scripts/visualize.py
