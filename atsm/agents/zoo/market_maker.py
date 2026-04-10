@@ -114,12 +114,13 @@ class MarketMakerAgent(BaseZooAgent):
         if sigma < 1e-10:
             sigma = 1e-10
 
-        # Compute reservation price and optimal spread
+        # Compute reservation price and optimal spread.
+        # Normalize time to [0, 1]: A-S formula requires a fraction, not raw steps.
         r, delta = self.compute_reservation_and_spread(
             mid_price=mid,
             inventory=self.inventory,
             sigma=sigma,
-            time_remaining=self._remaining_steps(),
+            time_remaining=self._remaining_steps() / self._episode_length,
         )
 
         bid_price = r - delta / 2.0
@@ -158,7 +159,7 @@ class MarketMakerAgent(BaseZooAgent):
         mid_price: float,
         inventory: float,
         sigma: float,
-        time_remaining: int,
+        time_remaining: float,
     ) -> tuple[float, float]:
         """Compute A-S reservation price and optimal spread.
 
@@ -170,7 +171,7 @@ class MarketMakerAgent(BaseZooAgent):
             mid_price: Current mid-price.
             inventory: Current position (q). Positive = long.
             sigma: Rolling realized volatility.
-            time_remaining: Steps remaining in the episode (T - t).
+            time_remaining: Normalized time fraction [0, 1] remaining in episode.
 
         Returns:
             Tuple of (reservation_price, optimal_spread).

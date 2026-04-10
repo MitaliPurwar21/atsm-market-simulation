@@ -3,11 +3,11 @@
 Extends the BaseAgent ABC with shared functionality that all zoo agents need:
 - Inventory and position tracking
 - Outstanding order management with cancel_orders()
-- Observation parsing helpers for the 155-dim zoo layout
+- Observation parsing helpers for the 156-dim zoo layout
 - Order ID generation
 - Common technical indicators (EMA, rolling volatility)
 
-Zoo observation layout (155 floats):
+Zoo observation layout (156 floats):
     Per-asset features (148):
         L2 orderbook: 20 (5 bid price+qty interleaved + 5 ask price+qty interleaved)
         Price history: 50 (last 50 mid-prices)
@@ -15,6 +15,7 @@ Zoo observation layout (155 floats):
         Recent log-returns: 28 (last 28 log-returns)
     Regime one-hot: 3 (BULL, BEAR, CRISIS)
     Opponent features: 4 (order flow imbalance, cancel rate, volume concentration, spread trend)
+    Inventory: 1 (normalized inventory / max_inventory, in [-1, 1])
 
 Source: PLAN Part 4, lines 238-248
 """
@@ -42,7 +43,7 @@ from atsm.core.types import (
 
 logger = logging.getLogger(__name__)
 
-# Zoo observation layout offsets (single asset, 155-dim)
+# Zoo observation layout offsets (single asset, 156-dim)
 _L2_OFFSET: int = 0
 _L2_SIZE: int = 20
 _PRICE_HIST_OFFSET: int = 20
@@ -129,7 +130,7 @@ class BaseZooAgent(BaseAgent):
         """Store current market observation.
 
         Args:
-            state: 155-dim zoo observation vector.
+            state: 156-dim zoo observation vector.
         """
         self._state = state
         self._step += 1
@@ -189,7 +190,7 @@ class BaseZooAgent(BaseAgent):
         """
 
     # -----------------------------------------------------------------------
-    # Observation parsing helpers (155-dim zoo layout)
+    # Observation parsing helpers (156-dim zoo layout)
     # -----------------------------------------------------------------------
 
     def _get_mid(self, asset_id: AssetID = 0) -> float:

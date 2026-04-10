@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from atsm.agents.zoo.market_maker import MarketMakerAgent
-from atsm.core.types import AgentConfig, AgentType, MarketMakerParams, OrderSide
+from atsm.core.types import AgentConfig, AgentType, MarketMakerParams, OrderSide, ZOO_OBS_DIM
 
 
 def _make_mm(
@@ -146,7 +146,7 @@ class TestASOrderGeneration:
     def test_generates_bid_and_ask(self) -> None:
         """Market maker should post both bid and ask."""
         mm = _make_mm()
-        obs = np.zeros(155)
+        obs = np.zeros(ZOO_OBS_DIM)
         obs[0] = 99.99; obs[1] = 10.0   # best bid
         obs[10] = 100.01; obs[11] = 10.0  # best ask
         obs[20:70] = np.linspace(99.5, 100.0, 50)  # price history with some variation
@@ -164,7 +164,7 @@ class TestASOrderGeneration:
         mm = _make_mm(max_inventory=100)
         mm.inventory = 100.0  # at max long
 
-        obs = np.zeros(155)
+        obs = np.zeros(ZOO_OBS_DIM)
         obs[0] = 99.99; obs[1] = 10.0
         obs[10] = 100.01; obs[11] = 10.0
         obs[20:70] = 100.0
@@ -181,7 +181,7 @@ class TestASOrderGeneration:
         mm = _make_mm(max_inventory=100)
         mm.inventory = -100.0  # at max short
 
-        obs = np.zeros(155)
+        obs = np.zeros(ZOO_OBS_DIM)
         obs[0] = 99.99; obs[1] = 10.0
         obs[10] = 100.01; obs[11] = 10.0
         obs[20:70] = 100.0
@@ -197,7 +197,7 @@ class TestASOrderGeneration:
         """Outstanding orders should be cancelled each step."""
         mm = _make_mm()
 
-        obs = np.zeros(155)
+        obs = np.zeros(ZOO_OBS_DIM)
         obs[0] = 99.99; obs[1] = 10.0
         obs[10] = 100.01; obs[11] = 10.0
         obs[20:70] = 100.0
@@ -222,7 +222,7 @@ class TestASOrderGeneration:
         """Bid price should always be below ask price."""
         mm = _make_mm()
 
-        obs = np.zeros(155)
+        obs = np.zeros(ZOO_OBS_DIM)
         obs[0] = 99.99; obs[1] = 10.0
         obs[10] = 100.01; obs[11] = 10.0
         obs[20:70] = np.linspace(99.0, 100.0, 50)

@@ -36,7 +36,7 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from atsm.agents.zoo.rl_wrapper import RLZooAgent, ZooRLNetwork
+from atsm.agents.zoo.rl_wrapper import MarketMakerRLNetwork, RLZooAgent, ZooRLNetwork
 from atsm.core.constants import (
     MANIPULATOR_MIN_CANCEL_RATE,
     MEAN_REVERSION_MAX_HOLD_STEPS,
@@ -80,16 +80,20 @@ def compute_zoo_reward(
     hold_time: float = 0.0,
     trend_signal: float = 0.0,
     position_sign: float = 0.0,
+    price_offset: float = 0.0,
+    did_cancel_with_spoofs: bool = False,
+    did_spoof: bool = False,
 ) -> float:
     """Compute the reward signal for a zoo agent based on its type.
 
     Each agent type has a distinct reward structure reflecting its
-    economic role in the market:
+    economic role in the market. This scalar version matches the
+    vectorized reward in VectorizedZooSimulator.step().
 
-    - Market Maker: spread capture - inventory risk penalty
-    - Momentum: PnL + bonus when position aligns with trend
+    - Market Maker: spread_income (offset * fill_rate * 0.20) - 0.30 * inv_ratio
+    - Momentum: PnL + 0.10 * max(0, position_sign * trend_signal)
     - Mean Reversion: PnL - holding time penalty (encourages quick exit)
-    - Manipulator: PnL + cancel-rate bonus (incentivizes spoofing pattern)
+    - Manipulator: PnL + 0.50 * cancel_rate (incentivizes spoofing pattern)
 
     Args:
         agent_type: Type of zoo agent.
@@ -101,6 +105,7 @@ def compute_zoo_reward(
         hold_time: How long the current position has been held (steps).
         trend_signal: EMA crossover signal strength (for momentum).
         position_sign: +1 if long, -1 if short, 0 if flat.
+        price_offset: Average price offset in ticks (for MM tight-quote bonus).
 
     Returns:
         Scalar reward for this step.
@@ -108,19 +113,22 @@ def compute_zoo_reward(
     Source: PLAN Part 4, lines 349-368
     """
     if agent_type == AgentType.MARKET_MAKER:
-        # Reward: spread capture (PnL) - quadratic inventory penalty
-        # High inventory = high risk → penalize to learn inventory management
+        # Spread capture: earn price_offset * fill_rate (proportional to half-spread
+        # earned per fill). With exponential fill decay in the vectorized sim,
+        # this objective peaks at ~2 ticks — balancing fill frequency vs spread size.
         inventory_ratio = abs(inventory) / max(max_inventory, 1.0)
-        inventory_penalty = 0.1 * inventory_ratio ** 2
-        # Bonus for fill rate (reward providing liquidity)
-        fill_bonus = 0.01 * fill_rate
-        return pnl_delta - inventory_penalty + fill_bonus
+        spread_income = price_offset * fill_rate * 0.20
+        # Linear inventory penalty: gentler than quadratic, doesn't dominate at
+        # moderate inventory levels so spread_income can drive the gradient
+        inventory_penalty = 0.30 * inventory_ratio
+        return spread_income - inventory_penalty
 
     if agent_type == AgentType.MOMENTUM:
-        # Reward: PnL + trend-alignment bonus
-        # When position direction matches trend, give bonus
+        # Reward: PnL + trend-alignment bonus (2× strength vs previous 0.05)
+        # Stronger signal needed because market-order fills align with trend,
+        # making the held-position bonus the key learning gradient
         alignment = position_sign * trend_signal
-        trend_bonus = 0.05 * max(0.0, alignment)
+        trend_bonus = 0.10 * max(0.0, alignment)
         return pnl_delta + trend_bonus
 
     if agent_type == AgentType.MEAN_REVERSION:
@@ -130,11 +138,10 @@ def compute_zoo_reward(
         return pnl_delta - hold_penalty
 
     if agent_type == AgentType.MANIPULATOR:
-        # Reward: PnL + cancel-rate bonus
-        # Incentivizes the spoof-and-cancel pattern:
-        # place large fake orders, then cancel them after price moves
-        cancel_bonus = 0.02 * cancel_rate
-        return pnl_delta + cancel_bonus
+        # Per-step immediate reward matching vectorized path
+        cancel_reward = 0.50 if did_cancel_with_spoofs else 0.0
+        spoof_reward = 0.05 if did_spoof else 0.0
+        return pnl_delta + cancel_reward + spoof_reward
 
     return pnl_delta  # fallback
 
@@ -183,9 +190,19 @@ def check_convergence(
 
     if agent_type == AgentType.MEAN_REVERSION:
         hold = metrics.get("avg_hold_time", float("inf"))
-        if hold < MEAN_REVERSION_MAX_HOLD_STEPS:
-            return True, f"MeanRev converged: avg hold={hold:.0f} steps"
-        return False, f"MeanRev not converged: avg hold={hold:.0f} steps"
+        inv = metrics.get("mean_abs_inventory", float("inf"))
+        max_inv = metrics.get("max_inventory", 100.0)
+        hold_ok = hold < MEAN_REVERSION_MAX_HOLD_STEPS
+        # Must also maintain balanced inventory (not one-directional)
+        inv_ok = inv < 0.5 * max_inv
+        if hold_ok and inv_ok:
+            return True, f"MeanRev converged: avg hold={hold:.0f} steps, inv={inv:.1f}"
+        reasons = []
+        if not hold_ok:
+            reasons.append(f"avg hold={hold:.0f} steps")
+        if not inv_ok:
+            reasons.append(f"inv={inv:.1f}/{0.5 * max_inv:.1f}")
+        return False, f"MeanRev not converged: {', '.join(reasons)}"
 
     if agent_type == AgentType.MANIPULATOR:
         cancel = metrics.get("cancel_rate", 0.0)
@@ -243,6 +260,7 @@ class ZooEpisodeSimulator:
         self.price = initial_price
         self.tick_size = tick_size
         self._drift = drift
+        self._current_drift = drift  # randomized on reset()
         self._volatility = volatility
         self._agent_type = agent_type
         self._price_history = np.full(50, initial_price, dtype=np.float64)
@@ -266,7 +284,11 @@ class ZooEpisodeSimulator:
         self._spoof_count: int = 0
 
     def reset(self, initial_price: float = 100.0) -> None:
-        """Reset for a new episode."""
+        """Reset for a new episode.
+
+        Randomizes drift direction (+drift or -drift) each episode
+        to prevent PPO from exploiting a fixed upward bias.
+        """
         self.price = initial_price
         self._price_history[:] = initial_price
         self._volume_history[:] = 0.0
@@ -281,6 +303,8 @@ class ZooEpisodeSimulator:
         self._recent_cancels.clear()
         self._completed_hold_times.clear()
         self._spoof_count = 0
+        # Randomize drift direction per episode
+        self._current_drift = self._drift * (2 * self.rng.integers(0, 2) - 1)
 
     def step(
         self, agent: RLZooAgent,
@@ -306,11 +330,11 @@ class ZooEpisodeSimulator:
         """
         self._step += 1
 
-        # GBM price update
+        # GBM price update (uses randomized drift)
         z = self.rng.standard_normal()
         self._prev_price = self.price
         self.price *= np.exp(
-            (self._drift - 0.5 * self._volatility**2) + self._volatility * z
+            (self._current_drift - 0.5 * self._volatility**2) + self._volatility * z
         )
         price_change = self.price - self._prev_price
 
@@ -413,14 +437,20 @@ class ZooEpisodeSimulator:
         # Regime one-hot (default bull)
         obs[148] = 1.0  # BULL
 
+        # Inventory feature (normalized to [-1, 1])
+        max_inv = 100.0  # default max inventory for normalization
+        obs[155] = agent.inventory / max(max_inv, 1.0)
+
         # Fix 1: Metrics from rolling windows (not cumulative)
         fill_rate = sum(self._recent_fills) / max(len(self._recent_fills), 1)
         cancel_rate = sum(self._recent_cancels) / max(len(self._recent_cancels), 1)
 
-        # Fix 2: Hold time from completed trades, not current snapshot
-        hold_time_avg = (
-            float(np.mean(self._completed_hold_times))
-            if self._completed_hold_times
+        # Current open-position hold time (matches GPU per_env_hold).
+        # Used for per-step reward shaping. The convergence metric uses
+        # the rolling average of _completed_hold_times separately.
+        current_hold_time = (
+            float(self._step - self._hold_start_step)
+            if self._hold_start_step is not None
             else 0.0
         )
 
@@ -435,7 +465,7 @@ class ZooEpisodeSimulator:
 
         return (
             obs, pnl_delta, agent.inventory, fill_rate, cancel_rate,
-            hold_time_avg, trend_signal, trade_frequency_ratio,
+            current_hold_time, trend_signal, trade_frequency_ratio,
         )
 
 
@@ -481,6 +511,8 @@ class VectorizedZooSimulator:
         self.vol = volatility
         self.device = device or torch.device("cpu")
         self.seed = seed
+        self._max_inventory: float = 100.0  # default, updated by step() caller
+        self._current_drift: float = drift  # randomized on reset()
 
         # Set torch generator for reproducibility
         self._gen = torch.Generator(device=self.device)
@@ -526,7 +558,11 @@ class VectorizedZooSimulator:
         self.completed_hold_times: list[float] = []
 
     def reset(self) -> None:
-        """Reset all batch_size environments."""
+        """Reset all batch_size environments.
+
+        Randomizes drift direction (+drift or -drift) each episode
+        to prevent PPO from exploiting a fixed upward bias.
+        """
         self.prices.fill_(self.initial_price)
         self.prev_prices.fill_(self.initial_price)
         self.price_history.fill_(self.initial_price)
@@ -540,6 +576,11 @@ class VectorizedZooSimulator:
         self.ring_ptr = 0
         self.hold_start_steps.fill_(-1.0)
         self.completed_hold_times.clear()
+        # Randomize drift direction per episode.
+        # Use torch.rand (supports CUDA generator) instead of torch.randint (CPU only).
+        self._current_drift = self.drift * (
+            1.0 if torch.rand(1, device=self.device, generator=self._gen).item() > 0.5 else -1.0
+        )
 
     def get_initial_obs(self) -> torch.Tensor:
         """Build the initial observation tensor for all envs.
@@ -568,6 +609,11 @@ class VectorizedZooSimulator:
         obs[:, 70:120] = self.volume_history
         obs[:, 120:148] = self.return_history
         obs[:, 148] = 1.0  # BULL regime
+        # Dims 151-154: opponent features — zeros in simulator, populated in
+        # real MultiAssetMarketEnv. Agents learn to ignore these during training
+        # and use them as bonus signal during deployment.
+        # Inventory feature (normalized to [-1, 1])
+        obs[:, 155] = self.inventories / max(self._max_inventory, 1.0)
         return obs
 
     def step(
@@ -579,7 +625,9 @@ class VectorizedZooSimulator:
         """Step all environments in parallel using tensor operations.
 
         Args:
-            actions: (batch_size, 3) tensor with
+            actions: Action tensor. For MM: (batch_size, 4) with
+                [bid_offset, ask_offset, bid_size, ask_size].
+                For others: (batch_size, 3) with
                 [action_type, squashed_price, squashed_size].
                 For manipulator: action_type in {0,1,2,3,4,5}.
             agent_type: Which agent type (affects fill/spoof logic).
@@ -591,80 +639,133 @@ class VectorizedZooSimulator:
             metrics: dict of tensors with fill_rate, cancel_rate, etc.
         """
         self.step_count += 1
+        self._max_inventory = max_inventory
 
-        # --- 1. GBM price update (vectorized) ---
+        # --- 1. GBM price update (vectorized, uses randomized drift) ---
         z = torch.randn(
             self.batch_size, device=self.device, generator=self._gen,
         )
         self.prev_prices = self.prices.clone()
         self.prices = self.prices * torch.exp(
-            (self.drift - 0.5 * self.vol ** 2) + self.vol * z
+            (self._current_drift - 0.5 * self.vol ** 2) + self.vol * z
         )
         price_change = self.prices - self.prev_prices
 
         # --- 2. Decode actions ---
-        action_types = actions[:, 0].long()
-
         # Track previous inventory for hold time
         prev_inv = self.inventories.clone()
 
         # --- 3. Fill simulation (vectorized) ---
-        buy_mask = (action_types == 1)
-        sell_mask = (action_types == 2)
-        spoof_mask = (action_types == 3) | (action_types == 4)
-        cancel_mask = (action_types == 5)
-        nothing_mask = (action_types == 0)
+        if agent_type == AgentType.MARKET_MAKER:
+            # MM dual-sided: actions = [bid_offset, ask_offset, bid_size, ask_size]
+            # Both bid and ask are always placed simultaneously
+            bid_offset_ticks = torch.abs(actions[:, 0]) * 5.0
+            ask_offset_ticks = torch.abs(actions[:, 1]) * 5.0
+            bid_size_frac = torch.clamp(actions[:, 2], min=0.1, max=1.0)
+            ask_size_frac = torch.clamp(actions[:, 3], min=0.1, max=1.0)
 
-        # Price offset from agent's action affects fill probability:
-        # Orders close to mid (small offset) fill easily, far orders rarely fill.
-        # offset_ticks = |action[1]| * 5.0 (maps tanh output to 0-5 tick range)
-        offset_ticks = torch.abs(actions[:, 1]) * 5.0
-        offset_penalty = 1.0 / (1.0 + offset_ticks * 0.3)  # steeper decay than before
+            # Exponential fill decay: fill_prob = 0.5 * exp(-0.5 * offset_ticks)
+            # Unlike linear decay (1/(1+0.3x)), the exponential makes
+            # spread_income = offset * fill_prob peak at offset = 2 ticks,
+            # giving PPO a concave objective with a finite optimal quote.
+            # Also: fills are independent of price direction (symmetric flow model)
+            # so both sides can fill in the same step, enabling round-trip rewards.
+            bid_fill_prob = torch.clamp(
+                0.50 * torch.exp(-0.50 * bid_offset_ticks), min=0.01, max=0.70,
+            )
+            bid_rand = torch.rand(self.batch_size, device=self.device, generator=self._gen)
+            filled_bid = bid_rand < bid_fill_prob
 
-        # BUY fill: base 0.15 (not 0.30) + price move bonus, scaled by offset
-        buy_fill_prob = (0.15 + 0.35 * torch.clamp(
-            -price_change / (self.prices * 0.001 + 1e-8), min=0.0,
-        )) * offset_penalty
-        buy_fill_prob = torch.clamp(buy_fill_prob, min=0.01, max=0.7)
-        buy_rand = torch.rand(
-            self.batch_size, device=self.device, generator=self._gen,
-        )
-        filled_buy = (buy_rand < buy_fill_prob) & buy_mask
+            ask_fill_prob = torch.clamp(
+                0.50 * torch.exp(-0.50 * ask_offset_ticks), min=0.01, max=0.70,
+            )
+            ask_rand = torch.rand(self.batch_size, device=self.device, generator=self._gen)
+            filled_ask = ask_rand < ask_fill_prob
 
-        # SELL fill: same logic, price rose = better for seller
-        sell_fill_prob = (0.15 + 0.35 * torch.clamp(
-            price_change / (self.prices * 0.001 + 1e-8), min=0.0,
-        )) * offset_penalty
-        sell_fill_prob = torch.clamp(sell_fill_prob, min=0.01, max=0.7)
-        sell_rand = torch.rand(
-            self.batch_size, device=self.device, generator=self._gen,
-        )
-        filled_sell = (sell_rand < sell_fill_prob) & sell_mask
+            # Inventory change: bid fills add, ask fills subtract
+            self.inventories = (
+                self.inventories
+                + filled_bid.float() * 5.0 * bid_size_frac
+                - filled_ask.float() * 5.0 * ask_size_frac
+            )
 
-        # Update inventory
-        self.inventories = (
-            self.inventories
-            + filled_buy.float() * 5.0
-            - filled_sell.float() * 5.0
-        )
+            # Ring buffers: record fills (either side)
+            self.recent_fills[:, self.ring_ptr] = (filled_bid | filled_ask).float()
+            self.recent_cancels[:, self.ring_ptr] = 0.0
 
-        # Spoof tracking (manipulator only)
-        self.spoof_counts = self.spoof_counts + spoof_mask.float()
+            # For reward calculation below
+            filled_buy = filled_bid
+            filled_sell = filled_ask
+            offset_ticks = (bid_offset_ticks + ask_offset_ticks) / 2.0
+        else:
+            action_types = actions[:, 0].long()
 
-        # Cancel: record cancels in ring buffer, reset spoof count
-        cancel_with_spoofs = cancel_mask & (self.spoof_counts > 0)
-        self.recent_cancels[:, self.ring_ptr] = cancel_with_spoofs.float()
-        # Reset spoof count on cancel
-        self.spoof_counts = self.spoof_counts * (~cancel_mask).float()
+            buy_mask = (action_types == 1)
+            sell_mask = (action_types == 2)
+            spoof_mask = (action_types == 3) | (action_types == 4)
+            cancel_mask = (action_types == 5)
+            nothing_mask = (action_types == 0)
 
-        # --- 4. Update ring buffers ---
-        self.recent_fills[:, self.ring_ptr] = (
-            filled_buy | filled_sell
-        ).float()
+            # Price offset from agent's action affects fill probability:
+            # Orders close to mid (small offset) fill easily, far orders rarely fill.
+            # offset_ticks = |action[1]| * 5.0 (maps tanh output to 0-5 tick range)
+            offset_ticks = torch.abs(actions[:, 1]) * 5.0
+            offset_penalty = 1.0 / (1.0 + offset_ticks * 0.3)  # steeper decay than before
 
-        # For non-manipulator: DO_NOTHING counts as a cancel
-        if agent_type != AgentType.MANIPULATOR:
-            self.recent_cancels[:, self.ring_ptr] = nothing_mask.float()
+            if agent_type == AgentType.MOMENTUM:
+                # Market-order semantics: momentum traders chase trends with
+                # aggressive orders that fill immediately at the best available
+                # price. Fill probability is symmetric (no adverse selection) —
+                # unlike passive limit orders which fill best on adverse moves.
+                buy_fill_prob = torch.clamp(0.50 * offset_penalty, min=0.01, max=0.70)
+                sell_fill_prob = torch.clamp(0.50 * offset_penalty, min=0.01, max=0.70)
+            else:
+                # Limit-order semantics for MR / Manipulator:
+                # BUY fills best when price drops (your bid gets hit),
+                # SELL fills best when price rises (your ask gets lifted).
+                buy_fill_prob = (0.25 + 0.25 * torch.clamp(
+                    -price_change / (self.prices * 0.001 + 1e-8), min=0.0,
+                )) * offset_penalty
+                buy_fill_prob = torch.clamp(buy_fill_prob, min=0.01, max=0.7)
+                sell_fill_prob = (0.25 + 0.25 * torch.clamp(
+                    price_change / (self.prices * 0.001 + 1e-8), min=0.0,
+                )) * offset_penalty
+                sell_fill_prob = torch.clamp(sell_fill_prob, min=0.01, max=0.7)
+
+            buy_rand = torch.rand(
+                self.batch_size, device=self.device, generator=self._gen,
+            )
+            filled_buy = (buy_rand < buy_fill_prob) & buy_mask
+
+            sell_rand = torch.rand(
+                self.batch_size, device=self.device, generator=self._gen,
+            )
+            filled_sell = (sell_rand < sell_fill_prob) & sell_mask
+
+            # Update inventory
+            self.inventories = (
+                self.inventories
+                + filled_buy.float() * 5.0
+                - filled_sell.float() * 5.0
+            )
+
+            # Spoof tracking (manipulator only)
+            self.spoof_counts = self.spoof_counts + spoof_mask.float()
+
+            # Cancel: record cancels in ring buffer, reset spoof count
+            cancel_with_spoofs = cancel_mask & (self.spoof_counts > 0)
+            self.recent_cancels[:, self.ring_ptr] = cancel_with_spoofs.float()
+            # Reset spoof count on cancel
+            self.spoof_counts = self.spoof_counts * (~cancel_mask).float()
+
+            # --- 4. Update ring buffers ---
+            self.recent_fills[:, self.ring_ptr] = (
+                filled_buy | filled_sell
+            ).float()
+
+            # DO_NOTHING is neither a fill nor a cancel — leave the ring buffer
+            # at its default 0 for that slot. (Previously this inflated
+            # cancel_rate for non-manipulator agents and corrupted convergence.)
 
         self.ring_ptr = (self.ring_ptr + 1) % 1000
 
@@ -708,16 +809,27 @@ class VectorizedZooSimulator:
         # Type-specific reward (vectorized version of compute_zoo_reward)
         if agent_type == AgentType.MARKET_MAKER:
             inv_ratio = torch.abs(self.inventories) / max(max_inventory, 1.0)
-            inv_penalty = 0.1 * inv_ratio ** 2
-            fill_bonus = 0.01 * fill_rate
-            rewards = pnl - inv_penalty + fill_bonus
+            # Spread capture: earn half-spread per fill (bid_offset when bid fills,
+            # ask_offset when ask fills). With exponential fill decay this peaks at
+            # ~2 ticks — PPO learns to quote tight enough to fill regularly.
+            spread_income = (
+                bid_offset_ticks * filled_bid.float()
+                + ask_offset_ticks * filled_ask.float()
+            ) * 0.20
+            # Linear inventory penalty: gentler than quadratic so it doesn't
+            # overwhelm spread_income at moderate inventory levels
+            inv_penalty = 0.30 * inv_ratio
+            rewards = spread_income - inv_penalty
 
         elif agent_type == AgentType.MOMENTUM:
             # Trend signal from recent returns
             trend_signal = self.return_history[:, -10:].mean(dim=1) / max(self.vol, 1e-8)
             position_sign = torch.sign(self.inventories)
             alignment = position_sign * trend_signal
-            trend_bonus = 0.05 * torch.clamp(alignment, min=0.0)
+            # 2× stronger bonus: fills now align with trend direction (market-order
+            # fill model), so the gradient between aligned and mis-aligned positions
+            # needs to be large enough to outweigh PnL noise
+            trend_bonus = 0.10 * torch.clamp(alignment, min=0.0)
             rewards = pnl + trend_bonus
 
         elif agent_type == AgentType.MEAN_REVERSION:
@@ -732,8 +844,13 @@ class VectorizedZooSimulator:
             rewards = pnl - hold_penalty
 
         elif agent_type == AgentType.MANIPULATOR:
-            cancel_bonus = 0.02 * cancel_rate
-            rewards = pnl + cancel_bonus
+            # Per-step immediate reward (not rolling average which smooths signal away):
+            # CANCEL with active spoofs: +0.50 (the main goal)
+            # SPOOF action: +0.05 (small shaping to discover spoofing first)
+            # This gives PPO a 55x stronger signal than the rolling cancel_rate approach
+            cancel_reward = 0.50 * cancel_with_spoofs.float()
+            spoof_reward = 0.05 * spoof_mask.float()
+            rewards = pnl + cancel_reward + spoof_reward
 
         else:
             rewards = pnl
@@ -774,6 +891,8 @@ class VectorizedZooSimulator:
         obs[:, 70:120] = self.volume_history
         obs[:, 120:148] = self.return_history
         obs[:, 148] = 1.0  # BULL regime
+        # Inventory feature (normalized to [-1, 1])
+        obs[:, 155] = self.inventories / max(max_inventory, 1.0)
 
         # --- 10. Metrics ---
         # Trade frequency ratio (rolling window)
@@ -781,10 +900,12 @@ class VectorizedZooSimulator:
         actual_trade_rate = fill_rate  # fill_rate is already fills / valid_steps
         trade_frequency_ratio = actual_trade_rate / baseline_trade_rate
 
+        # Default to inf when no trades have completed yet — prevents MR
+        # convergence from trivially passing on a flat agent that never traded.
         hold_time_avg_scalar = (
             float(np.mean(self.completed_hold_times))
             if self.completed_hold_times
-            else 0.0
+            else float("inf")
         )
 
         metrics = {
@@ -848,11 +969,17 @@ def train_zoo_agent(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Create network and PPO agent
+    # Market maker uses MarketMakerRLNetwork with 4 continuous actions
     # Manipulator gets 6 action types (adds SPOOF_BUY, SPOOF_SELL, CANCEL_ALL)
-    action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
-    network = ZooRLNetwork(
-        obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
-    ).to(device)
+    if agent_type == AgentType.MARKET_MAKER:
+        network: ZooRLNetwork | MarketMakerRLNetwork = MarketMakerRLNetwork(
+            obs_dim=ZOO_OBS_DIM, hidden_dim=128,
+        ).to(device)
+    else:
+        action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
+        network = ZooRLNetwork(
+            obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
+        ).to(device)
     ppo_agent = PPOAgent(network, ppo_config, device)
 
     max_inv = 100.0
@@ -939,20 +1066,25 @@ def _train_zoo_agent_vectorized(
     """
     rollout_length = ppo_config.rollout_length
 
-    # Rollout buffer (numpy-backed, filled in bulk)
-    buffer = RolloutBuffer(
-        buffer_size=rollout_length,
-        obs_dim=ZOO_OBS_DIM,
-        action_dim=3,
-    )
+    # MM uses 4 continuous actions, others use 3 (type + 2 continuous)
+    action_dim = 4 if agent_type == AgentType.MARKET_MAKER else 3
 
-    # GPU accumulation tensors
+    # GPU rollout tensors (no numpy buffer — stays on GPU through GAE + PPO)
     gpu_obs = torch.zeros(rollout_length, ZOO_OBS_DIM, device=device)
-    gpu_actions = torch.zeros(rollout_length, 3, device=device)
+    gpu_actions = torch.zeros(rollout_length, action_dim, device=device)
     gpu_log_probs = torch.zeros(rollout_length, device=device)
     gpu_rewards = torch.zeros(rollout_length, device=device)
     gpu_values = torch.zeros(rollout_length, device=device)
     gpu_ptr = 0
+
+    # GPU metric ring buffers — avoid per-step .item() CUDA syncs that
+    # block the pipeline and cut GPU utilization to ~30-50%.
+    _METRIC_RING = 1000
+    gpu_ring_rewards = torch.zeros(_METRIC_RING, device=device)
+    gpu_ring_inventories = torch.zeros(_METRIC_RING, device=device)
+    gpu_ring_fill_rates = torch.zeros(_METRIC_RING, device=device)
+    gpu_ring_cancel_rates = torch.zeros(_METRIC_RING, device=device)
+    ring_write = 0
 
     # Create vectorized simulator
     sim = VectorizedZooSimulator(
@@ -978,12 +1110,6 @@ def _train_zoo_agent_vectorized(
     # Get initial obs
     sim.reset()
     obs = sim.get_initial_obs()  # (batch_size, ZOO_OBS_DIM)
-
-    # Rolling metrics for convergence (scalar, updated per batch)
-    recent_rewards: list[float] = []
-    recent_inventories: list[float] = []
-    recent_fill_rates: list[float] = []
-    recent_cancel_rates: list[float] = []
 
     while steps_done < max_steps and not converged:
         # Episode reset every episode_length simulator steps
@@ -1012,70 +1138,77 @@ def _train_zoo_agent_vectorized(
         obs = next_obs
         steps_done += batch_size
 
-        # Track scalar metrics (batch means, cheap)
-        mean_reward = rewards.mean().item()
-        mean_pnl = (sim.inventories * (sim.prices - sim.prev_prices) * 0.01).mean().item()
-        history["reward"].append(mean_reward)
-        history["pnl"].append(mean_pnl)
-        recent_rewards.append(mean_reward)
-        recent_inventories.append(torch.abs(sim.inventories).mean().item())
-        recent_fill_rates.append(metrics["fill_rate"].mean().item())
-        recent_cancel_rates.append(metrics["cancel_rate"].mean().item())
+        # GPU metric accumulation — NO .item() sync, stays async
+        idx = ring_write % _METRIC_RING
+        gpu_ring_rewards[idx] = rewards.mean()
+        gpu_ring_inventories[idx] = torch.abs(sim.inventories).mean()
+        gpu_ring_fill_rates[idx] = metrics["fill_rate"].mean()
+        gpu_ring_cancel_rates[idx] = metrics["cancel_rate"].mean()
+        ring_write += 1
 
-        # Bound rolling windows
-        if len(recent_rewards) > 500:
-            recent_rewards = recent_rewards[-500:]
-            recent_inventories = recent_inventories[-500:]
-            recent_fill_rates = recent_fill_rates[-500:]
-            recent_cancel_rates = recent_cancel_rates[-500:]
-
-        # PPO update when GPU accumulation buffer is full
+        # PPO update when GPU rollout buffer is full.
+        # GAE computed on GPU; update_from_gpu avoids numpy round-trip.
         if gpu_ptr >= rollout_length:
-            # Bulk transfer GPU -> CPU numpy
-            buffer.obs[:rollout_length] = gpu_obs.cpu().numpy()
-            buffer.actions[:rollout_length] = gpu_actions.cpu().numpy()
-            buffer.log_probs[:rollout_length] = gpu_log_probs.cpu().numpy()
-            buffer.rewards[:rollout_length] = gpu_rewards.cpu().numpy()
-            buffer.values[:rollout_length] = gpu_values.cpu().numpy()
-            buffer.terminateds[:rollout_length] = 0.0
-            buffer.ptr = rollout_length
-
-            # Bootstrap value for GAE
             with torch.no_grad():
-                # Use first env's obs as representative
-                last_value = network.get_value(obs[:1]).item()
+                last_val = network.get_value(obs[:1]).squeeze()
+                advantages = torch.zeros(rollout_length, device=device)
+                last_gae = torch.tensor(0.0, device=device)
+                for t in reversed(range(rollout_length)):
+                    next_val = last_val if t == rollout_length - 1 else gpu_values[t + 1]
+                    delta = gpu_rewards[t] + ppo_config.gamma * next_val - gpu_values[t]
+                    last_gae = delta + ppo_config.gamma * ppo_config.gae_lambda * last_gae
+                    advantages[t] = last_gae
+                returns = advantages + gpu_values[:rollout_length]
 
-            buffer.compute_gae(
-                last_value=last_value,
-                last_terminated=False,
-                gamma=ppo_config.gamma,
-                gae_lambda=ppo_config.gae_lambda,
+            ppo_agent.update_from_gpu(
+                gpu_obs[:rollout_length],
+                gpu_actions[:rollout_length],
+                gpu_log_probs[:rollout_length],
+                advantages,
+                returns,
             )
-            ppo_agent.update(buffer)
-            buffer.reset()
             gpu_ptr = 0
             ppo_updates_done += 1
 
-        # Convergence check — gated by minimum PPO updates to prevent
-        # false convergence from batch-mean smoothing over 1024 envs
+        # Convergence check — single bulk GPU→CPU sync here only.
+        # Gated by minimum PPO updates to prevent false convergence.
         if (steps_done % eval_interval < batch_size
                 and steps_done > batch_size
                 and ppo_updates_done >= min_ppo_updates_before_eval):
+            # Bulk sync: 4 GPU→CPU transfers (instead of 5 per step).
+            # Roll the ring so the most-recent entry is last — mean is
+            # order-invariant but history/log reads expect recency order.
+            ptr = ring_write % _METRIC_RING
+            if ring_write <= _METRIC_RING:
+                rewards_cpu = gpu_ring_rewards[:ring_write].cpu().numpy()
+                inv_cpu = gpu_ring_inventories[:ring_write].cpu().numpy()
+                fill_cpu = gpu_ring_fill_rates[:ring_write].cpu().numpy()
+                cancel_cpu = gpu_ring_cancel_rates[:ring_write].cpu().numpy()
+            else:
+                rewards_cpu = torch.roll(gpu_ring_rewards, -ptr).cpu().numpy()
+                inv_cpu = torch.roll(gpu_ring_inventories, -ptr).cpu().numpy()
+                fill_cpu = torch.roll(gpu_ring_fill_rates, -ptr).cpu().numpy()
+                cancel_cpu = torch.roll(gpu_ring_cancel_rates, -ptr).cpu().numpy()
+
+            # Populate history from GPU metrics (bulk, not per-step)
+            history["reward"].extend(rewards_cpu[-50:].tolist())
+            history["pnl"].extend(rewards_cpu[-50:].tolist())  # proxy
+
             hold_time_avg = metrics["hold_time_avg"].item()
             trade_freq_ratio = metrics["trade_frequency_ratio"].mean().item()
             eval_metrics = {
-                "mean_abs_inventory": float(np.mean(recent_inventories[-50:])),
+                "mean_abs_inventory": float(inv_cpu[-50:].mean()),
                 "max_inventory": max_inv,
-                "fill_rate": float(np.mean(recent_fill_rates[-50:])),
+                "fill_rate": float(fill_cpu[-50:].mean()),
                 "trade_frequency_ratio": trade_freq_ratio,
                 "avg_hold_time": hold_time_avg,
-                "cancel_rate": float(np.mean(recent_cancel_rates[-50:])),
+                "cancel_rate": float(cancel_cpu[-50:].mean()),
             }
             converged, reason = check_convergence(agent_type, eval_metrics)
             logger.info(
                 "Zoo %s at %d/%d steps, %d PPO updates (GPU-vec): %s | mean_reward=%.4f",
                 agent_type.value, steps_done, max_steps, ppo_updates_done, reason,
-                float(np.mean(recent_rewards[-50:])),
+                float(rewards_cpu[-50:].mean()),
             )
 
     if not converged:
@@ -1084,6 +1217,14 @@ def _train_zoo_agent_vectorized(
             "using RL policy as-is",
             agent_type.value, steps_done,
         )
+
+    # Final bulk sync: ensure history is populated even for short runs
+    # that never hit an eval interval.
+    if ring_write > 0 and not history["reward"]:
+        n = min(ring_write, _METRIC_RING)
+        final_rewards = gpu_ring_rewards[:n].cpu().numpy()
+        history["reward"].extend(final_rewards.tolist())
+        history["pnl"].extend(final_rewards.tolist())
 
     logger.info("Zoo %s training complete: %d steps, converged=%s (GPU-vec)",
                 agent_type.value, steps_done, converged)
@@ -1136,11 +1277,14 @@ def _train_zoo_agent_cpu(
         device=device,
     )
 
+    # MM uses 4 continuous actions, others use 3 (type + 2 continuous)
+    action_dim = 4 if agent_type == AgentType.MARKET_MAKER else 3
+
     # Rollout buffer
     buffer = RolloutBuffer(
         buffer_size=ppo_config.rollout_length,
         obs_dim=ZOO_OBS_DIM,
-        action_dim=3,
+        action_dim=action_dim,
     )
 
     # Create simulator with realistic dynamics
@@ -1175,11 +1319,17 @@ def _train_zoo_agent_cpu(
 
         (
             obs, pnl_delta, inventory, fill_rate, cancel_rate,
-            hold_time_avg, trend_signal, trade_frequency_ratio,
+            current_hold_time, trend_signal, trade_frequency_ratio,
         ) = sim.step(agent)
 
         agent.observe(obs)
         agent.act()
+
+        # Extract price offset for MM tight-quote bonus
+        _price_offset = 0.0
+        if agent_type == AgentType.MARKET_MAKER and agent._last_action is not None:
+            a = agent._last_action.cpu().numpy().squeeze(0)
+            _price_offset = (abs(float(a[0])) + abs(float(a[1]))) / 2.0 * 5.0
 
         reward = compute_zoo_reward(
             agent_type=agent_type,
@@ -1188,9 +1338,10 @@ def _train_zoo_agent_cpu(
             max_inventory=max_inv,
             fill_rate=fill_rate,
             cancel_rate=cancel_rate,
-            hold_time=hold_time_avg,
+            hold_time=current_hold_time,
             trend_signal=trend_signal,
             position_sign=float(np.sign(inventory)),
+            price_offset=_price_offset,
         )
 
         if agent._last_obs is not None and agent._last_action is not None:
@@ -1234,12 +1385,19 @@ def _train_zoo_agent_cpu(
             buffer.reset()
 
         if steps_done % eval_interval == 0 and steps_done > 0:
+            # Convergence metric: average of completed trade hold times
+            # (inf if no positions have been closed yet — prevents trivial pass).
+            avg_completed_hold = (
+                float(np.mean(sim._completed_hold_times))
+                if sim._completed_hold_times
+                else float("inf")
+            )
             eval_metrics = {
                 "mean_abs_inventory": float(np.mean(recent_inventories[-eval_window:])),
                 "max_inventory": max_inv,
                 "fill_rate": float(np.mean(recent_fill_rates[-eval_window:])),
                 "trade_frequency_ratio": trade_frequency_ratio,
-                "avg_hold_time": hold_time_avg,
+                "avg_hold_time": avg_completed_hold,
                 "cancel_rate": float(np.mean(recent_cancel_rates[-eval_window:])),
             }
             converged, reason = check_convergence(agent_type, eval_metrics)
@@ -1347,7 +1505,7 @@ def train_all_zoo_agents(
 
 
 def save_zoo_checkpoints(
-    networks: dict[AgentType, ZooRLNetwork],
+    networks: dict[AgentType, ZooRLNetwork | MarketMakerRLNetwork],
     path: Path | str,
 ) -> None:
     """Save trained zoo networks to individual .pt files.
@@ -1366,7 +1524,7 @@ def save_zoo_checkpoints(
 def load_zoo_checkpoints(
     path: Path | str,
     device: torch.device | None = None,
-) -> dict[AgentType, ZooRLNetwork]:
+) -> dict[AgentType, ZooRLNetwork | MarketMakerRLNetwork]:
     """Load trained zoo networks from .pt files.
 
     Args:
@@ -1380,19 +1538,24 @@ def load_zoo_checkpoints(
     if device is None:
         device = torch.device("cpu")
 
-    networks: dict[AgentType, ZooRLNetwork] = {}
+    networks: dict[AgentType, ZooRLNetwork | MarketMakerRLNetwork] = {}
     for agent_type in AgentType:
         ckpt_file = path / f"{agent_type.value}.pt"
         if ckpt_file.exists():
-            action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
-            network = ZooRLNetwork(
-                obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
-            )
-            network.load_state_dict(
+            if agent_type == AgentType.MARKET_MAKER:
+                net: ZooRLNetwork | MarketMakerRLNetwork = MarketMakerRLNetwork(
+                    obs_dim=ZOO_OBS_DIM, hidden_dim=128,
+                )
+            else:
+                action_types = 6 if agent_type == AgentType.MANIPULATOR else 3
+                net = ZooRLNetwork(
+                    obs_dim=ZOO_OBS_DIM, hidden_dim=128, action_types=action_types,
+                )
+            net.load_state_dict(
                 torch.load(ckpt_file, map_location=device, weights_only=True)
             )
-            network.to(device)
-            networks[agent_type] = network
+            net.to(device)
+            networks[agent_type] = net
             logger.debug("Loaded zoo checkpoint for %s", agent_type.value)
 
     logger.info("Loaded %d zoo checkpoints from %s", len(networks), path)

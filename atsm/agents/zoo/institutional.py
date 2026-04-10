@@ -138,7 +138,7 @@ class InstitutionalInvestor(BaseZooAgent):
         """Store observation and update volatility tracking.
 
         Args:
-            state: 155-dim zoo observation vector.
+            state: 156-dim zoo observation vector.
         """
         super().observe(state)
 

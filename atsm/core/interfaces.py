@@ -74,7 +74,7 @@ class BaseAgent(ABC):
 
         Args:
             state: Market observation vector. Shape depends on environment:
-                (155,) for zoo agents in SingleAssetMarketEnv,
+                (156,) for zoo agents in SingleAssetMarketEnv,
                 (769,) for student in MultiAssetMarketEnv.
         """
 

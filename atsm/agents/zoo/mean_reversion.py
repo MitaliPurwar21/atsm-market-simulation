@@ -27,7 +27,6 @@ from atsm.core.types import (
 )
 
 _BASE_ORDER_SIZE: float = 10.0
-_MAX_POSITION: int = 200
 
 
 @register_agent("mean_reversion")
@@ -113,14 +112,16 @@ class MeanReversionTrader(BaseZooAgent):
         z_score = (current_price - rolling_mean) / rolling_std
         mid = current_price
 
+        max_position = self.params.max_position
+
         # Buy if z < -threshold (price below mean, expect reversion up)
         if z_score < -self.z_threshold:
-            if self.inventory >= _MAX_POSITION:
+            if self.inventory >= max_position:
                 return []
             excess = abs(z_score) - self.z_threshold
             size = min(
                 _BASE_ORDER_SIZE * (1.0 + excess),
-                float(_MAX_POSITION - self.inventory),
+                float(max_position - self.inventory),
             )
             size = max(size, 1.0)
             return [
@@ -133,12 +134,12 @@ class MeanReversionTrader(BaseZooAgent):
 
         # Sell if z > threshold (price above mean, expect reversion down)
         if z_score > self.z_threshold:
-            if self.inventory <= -_MAX_POSITION:
+            if self.inventory <= -max_position:
                 return []
             excess = abs(z_score) - self.z_threshold
             size = min(
                 _BASE_ORDER_SIZE * (1.0 + excess),
-                float(_MAX_POSITION + self.inventory),
+                float(max_position + self.inventory),
             )
             size = max(size, 1.0)
             return [

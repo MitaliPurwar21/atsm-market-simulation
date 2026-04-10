@@ -31,6 +31,9 @@ mkdir -p $TMPDIR $XDG_CACHE_HOME
 eval "$(conda shell.bash hook)"
 conda activate /scratch/ig2671/conda_envs/atsm
 
+# W&B experiment tracking (optional — training continues without it)
+[ -f /scratch/ig2671/.wandb_env ] && source /scratch/ig2671/.wandb_env
+
 echo "=================================================="
 echo "ATSM Full-Scale Training"
 echo "Job ID: $SLURM_JOB_ID"

@@ -1,18 +1,17 @@
 """RL-enhanced zoo agent wrapper (v2).
 
 Wraps any rule-based zoo agent with a small PPO policy network that learns
-to generate orders from the 155-dim zoo observation. The RL policy replaces
+to generate orders from the 156-dim zoo observation. The RL policy replaces
 the rule-based _compute_orders() while keeping all the shared infrastructure
 (inventory tracking, order management, observation parsing) from BaseZooAgent.
 
 Architecture per PLAN Part 4, lines 344-378:
     - 2-layer MLP (feedforward, no LSTM — zoo agents are simpler than student)
-    - Action space: 3 outputs
-        action_type: {DO_NOTHING=0, BUY=1, SELL=2} (discrete)
-        price_offset: continuous, tanh-squashed to [-5, 5] ticks from mid
-        size_fraction: continuous, sigmoid-squashed to [0.1, 1.0] of base size
+    - Action space: 3 outputs (standard) or 4 outputs (market maker dual-sided)
+        Standard: action_type {DO_NOTHING=0, BUY=1, SELL=2}, price_offset, size_fraction
+        MM: bid_offset, ask_offset, bid_size, ask_size (always quotes both sides)
     - Log-prob includes tanh/sigmoid change-of-variables correction
-    - Observation: 155-dim zoo observation
+    - Observation: 156-dim zoo observation (155 market + 1 inventory)
     - Buy orders: mid - |offset| * tick (always below mid for limit orders)
     - Sell orders: mid + |offset| * tick (always above mid for limit orders)
 
@@ -67,7 +66,7 @@ class ZooRLNetwork(nn.Module):
     tanh and sigmoid squashing, ensuring correct PPO importance ratios.
 
     Attributes:
-        obs_dim: Input observation dimension (155).
+        obs_dim: Input observation dimension (156).
         hidden_dim: Hidden layer size.
     """
 
@@ -107,7 +106,7 @@ class ZooRLNetwork(nn.Module):
         self.size_fraction_mean = nn.Linear(hidden_dim, 1)
 
         # Learnable log-std for continuous actions
-        self.price_offset_log_std = nn.Parameter(torch.zeros(1))
+        self.price_offset_log_std = nn.Parameter(torch.zeros(1) - 1.0)  # std=0.37, quotes near mid
         self.size_fraction_log_std = nn.Parameter(torch.zeros(1) - 1.0)
 
         # Value head (critic)
@@ -251,6 +250,177 @@ class ZooRLNetwork(nn.Module):
         return self.value_head(features).squeeze(-1)
 
 
+class MarketMakerRLNetwork(nn.Module):
+    """PPO actor-critic for market makers with dual-sided quoting.
+
+    Outputs 4 continuous actions instead of discrete+continuous:
+        bid_offset: tanh-squashed, bid price = mid - |offset| * 5 * tick
+        ask_offset: tanh-squashed, ask price = mid + |offset| * 5 * tick
+        bid_size: sigmoid-squashed to [0.1, 1.0] of base size
+        ask_size: sigmoid-squashed to [0.1, 1.0] of base size
+
+    This allows the MM to always quote both sides simultaneously,
+    which is how real market makers operate.
+
+    Attributes:
+        obs_dim: Input observation dimension (156).
+        hidden_dim: Hidden layer size.
+    """
+
+    def __init__(
+        self,
+        obs_dim: int = ZOO_OBS_DIM,
+        hidden_dim: int = 128,
+    ) -> None:
+        """Initialize the market maker RL network.
+
+        Args:
+            obs_dim: Observation dimension.
+            hidden_dim: Hidden layer width.
+        """
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.hidden_dim = hidden_dim
+
+        # Shared backbone (same architecture as ZooRLNetwork)
+        self.backbone = nn.Sequential(
+            nn.Linear(obs_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
+
+        # 4 continuous heads: bid_offset, ask_offset, bid_size, ask_size
+        self.bid_offset_mean = nn.Linear(hidden_dim, 1)
+        self.ask_offset_mean = nn.Linear(hidden_dim, 1)
+        self.bid_size_mean = nn.Linear(hidden_dim, 1)
+        self.ask_size_mean = nn.Linear(hidden_dim, 1)
+
+        # Shared log_std for offsets and sizes
+        self.offset_log_std = nn.Parameter(torch.zeros(1) - 1.0)  # start tight
+        self.size_log_std = nn.Parameter(torch.zeros(1) - 0.5)
+
+        # Value head (critic)
+        self.value_head = nn.Linear(hidden_dim, 1)
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Initialize weights with orthogonal initialization."""
+        for layer in self.backbone:
+            if isinstance(layer, nn.Linear):
+                nn.init.orthogonal_(layer.weight, gain=np.sqrt(2))
+                nn.init.zeros_(layer.bias)
+        for head in [self.bid_offset_mean, self.ask_offset_mean,
+                     self.bid_size_mean, self.ask_size_mean]:
+            nn.init.orthogonal_(head.weight, gain=0.01)
+            nn.init.zeros_(head.bias)
+        nn.init.orthogonal_(self.value_head.weight, gain=1.0)
+        nn.init.zeros_(self.value_head.bias)
+
+    def get_action_and_value(
+        self,
+        obs: torch.Tensor,
+        action: torch.Tensor | None = None,
+        lstm_state: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None]:
+        """Sample or evaluate 4-dim continuous actions for dual-sided quoting.
+
+        Actions stored in the buffer are POST-squash:
+            action[:, 0] = tanh(bid_offset)   in [-1, 1]
+            action[:, 1] = tanh(ask_offset)   in [-1, 1]
+            action[:, 2] = sigmoid(bid_size)  in [0, 1]
+            action[:, 3] = sigmoid(ask_size)  in [0, 1]
+
+        Args:
+            obs: Observation tensor (batch, obs_dim).
+            action: If provided, evaluate log_prob of these POST-squash
+                actions. Shape (batch, 4).
+            lstm_state: Unused — included for PPOAgent compatibility.
+
+        Returns:
+            Tuple of (action, log_prob, entropy, value, None).
+            action shape: (batch, 4).
+        """
+        features = self.backbone(obs)
+
+        bid_off_mean = self.bid_offset_mean(features)
+        ask_off_mean = self.ask_offset_mean(features)
+        bid_sz_mean = self.bid_size_mean(features)
+        ask_sz_mean = self.ask_size_mean(features)
+
+        offset_std = self.offset_log_std.exp().expand_as(bid_off_mean)
+        size_std = self.size_log_std.exp().expand_as(bid_sz_mean)
+
+        bid_off_dist = Normal(bid_off_mean, offset_std)
+        ask_off_dist = Normal(ask_off_mean, offset_std)
+        bid_sz_dist = Normal(bid_sz_mean, size_std)
+        ask_sz_dist = Normal(ask_sz_mean, size_std)
+
+        if action is None:
+            raw_bid_off = bid_off_dist.sample()
+            raw_ask_off = ask_off_dist.sample()
+            raw_bid_sz = bid_sz_dist.sample()
+            raw_ask_sz = ask_sz_dist.sample()
+
+            sq_bid_off = torch.tanh(raw_bid_off)
+            sq_ask_off = torch.tanh(raw_ask_off)
+            sq_bid_sz = torch.sigmoid(raw_bid_sz)
+            sq_ask_sz = torch.sigmoid(raw_ask_sz)
+
+            action = torch.cat([sq_bid_off, sq_ask_off, sq_bid_sz, sq_ask_sz], dim=-1)
+        else:
+            sq_bid_off = action[:, 0:1]
+            sq_ask_off = action[:, 1:2]
+            sq_bid_sz = action[:, 2:3]
+            sq_ask_sz = action[:, 3:4]
+
+            raw_bid_off = torch.atanh(sq_bid_off.clamp(-0.999, 0.999))
+            raw_ask_off = torch.atanh(sq_ask_off.clamp(-0.999, 0.999))
+            raw_bid_sz = torch.log(sq_bid_sz.clamp(0.001, 0.999)
+                                   / (1 - sq_bid_sz.clamp(0.001, 0.999)))
+            raw_ask_sz = torch.log(sq_ask_sz.clamp(0.001, 0.999)
+                                   / (1 - sq_ask_sz.clamp(0.001, 0.999)))
+
+        # Log-prob with change-of-variables correction
+        def _tanh_log_prob(dist: Normal, raw: torch.Tensor, sq: torch.Tensor) -> torch.Tensor:
+            return (dist.log_prob(raw) - torch.log(1.0 - sq.pow(2) + _SQUASH_EPS)).squeeze(-1)
+
+        def _sigmoid_log_prob(dist: Normal, raw: torch.Tensor, sq: torch.Tensor) -> torch.Tensor:
+            return (dist.log_prob(raw) - torch.log(sq * (1.0 - sq) + _SQUASH_EPS)).squeeze(-1)
+
+        log_prob = (
+            _tanh_log_prob(bid_off_dist, raw_bid_off, sq_bid_off)
+            + _tanh_log_prob(ask_off_dist, raw_ask_off, sq_ask_off)
+            + _sigmoid_log_prob(bid_sz_dist, raw_bid_sz, sq_bid_sz)
+            + _sigmoid_log_prob(ask_sz_dist, raw_ask_sz, sq_ask_sz)
+        )
+
+        entropy = (
+            bid_off_dist.entropy().squeeze(-1)
+            + ask_off_dist.entropy().squeeze(-1)
+            + bid_sz_dist.entropy().squeeze(-1)
+            + ask_sz_dist.entropy().squeeze(-1)
+        )
+
+        value = self.value_head(features).squeeze(-1)
+
+        return action, log_prob, entropy, value, None
+
+    def get_value(self, obs: torch.Tensor, *args: Any) -> torch.Tensor:
+        """Get value estimate only (no action sampling).
+
+        Args:
+            obs: Observation tensor (batch, obs_dim).
+            *args: Ignored (for LSTM state compatibility).
+
+        Returns:
+            Value tensor of shape (batch,).
+        """
+        features = self.backbone(obs)
+        return self.value_head(features).squeeze(-1)
+
+
 class RLZooAgent(BaseZooAgent):
     """RL-enhanced zoo agent (v2).
 
@@ -278,7 +448,7 @@ class RLZooAgent(BaseZooAgent):
         asset_id: AssetID = 0,
         tick_size: float = 0.01,
         episode_length: int = 1000,
-        network: ZooRLNetwork | None = None,
+        network: ZooRLNetwork | MarketMakerRLNetwork | None = None,
         device: torch.device | None = None,
     ) -> None:
         """Initialize the RL zoo agent.
@@ -291,7 +461,8 @@ class RLZooAgent(BaseZooAgent):
             asset_id: Which asset to trade.
             tick_size: Minimum price increment.
             episode_length: Episode length.
-            network: Pre-trained RL network. If None, creates a new one.
+            network: Pre-trained RL network (ZooRLNetwork or MarketMakerRLNetwork).
+                If None, creates a new ZooRLNetwork.
             device: Torch device.
         """
         super().__init__(
@@ -323,15 +494,19 @@ class RLZooAgent(BaseZooAgent):
     def _compute_orders(self) -> list[Order]:
         """Use RL network to generate orders.
 
-        The network outputs POST-squash actions:
+        For standard agents (ZooRLNetwork), the network outputs:
             action_type: 0=nothing, 1=buy, 2=sell
             squashed_price: tanh output in [-1, 1], scaled to [-5, 5] ticks
             squashed_size: sigmoid output in [0, 1], scaled to [0.1, 1.0]
 
-        Buy orders are placed BELOW mid, sell orders ABOVE mid.
+        For market makers (MarketMakerRLNetwork), the network outputs:
+            bid_offset: tanh output, bid price = mid - |offset| * 5 * tick
+            ask_offset: tanh output, ask price = mid + |offset| * 5 * tick
+            bid_size: sigmoid output, scaled to [0.1, 1.0]
+            ask_size: sigmoid output, scaled to [0.1, 1.0]
 
         Returns:
-            List of 0 or 1 orders.
+            List of 0-2 orders.
         """
         if self._state is None:
             return []
@@ -348,8 +523,30 @@ class RLZooAgent(BaseZooAgent):
         self._last_log_prob = float(log_prob.item())
         self._last_value = float(value.item())
 
-        # Decode POST-squash action
         action_np = action.cpu().numpy().squeeze(0)
+        mid = self._get_mid()
+
+        # Market maker dual-sided quoting path
+        if isinstance(self.network, MarketMakerRLNetwork):
+            bid_offset = float(action_np[0])  # tanh output
+            ask_offset = float(action_np[1])  # tanh output
+            bid_size_frac = float(action_np[2])  # sigmoid output
+            ask_size_frac = float(action_np[3])  # sigmoid output
+
+            bid_ticks = abs(bid_offset) * 5.0
+            ask_ticks = abs(ask_offset) * 5.0
+            bid_size = self._base_order_size * max(0.1, min(1.0, bid_size_frac))
+            ask_size = self._base_order_size * max(0.1, min(1.0, ask_size_frac))
+
+            bid_price = max(mid - bid_ticks * self.tick_size, self.tick_size)
+            ask_price = max(mid + ask_ticks * self.tick_size, self.tick_size)
+
+            return [
+                self._make_limit_order(OrderSide.BUY, bid_price, bid_size),
+                self._make_limit_order(OrderSide.SELL, ask_price, ask_size),
+            ]
+
+        # Standard single-action path
         action_type = int(action_np[0])
         squashed_price = float(action_np[1])  # tanh output, [-1, 1]
         squashed_size = float(action_np[2])   # sigmoid output, [0, 1]
@@ -358,13 +555,11 @@ class RLZooAgent(BaseZooAgent):
         price_ticks = abs(squashed_price) * 5.0  # [0, 5] ticks from mid
         size_fraction = max(0.1, min(1.0, squashed_size))
 
-        mid = self._get_mid()
-
         if action_type == 0:
             return []  # DO_NOTHING
 
-        if action_type == 1:  # BUY — place below mid
-            price = mid - price_ticks * self.tick_size
+        if action_type == 1:  # BUY — place above mid (aggressive cross)
+            price = mid + price_ticks * self.tick_size
             price = max(price, self.tick_size)
             size = self._base_order_size * size_fraction
             return [self._make_limit_order(OrderSide.BUY, price, size)]

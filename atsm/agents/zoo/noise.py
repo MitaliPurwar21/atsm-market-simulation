@@ -99,6 +99,10 @@ class NoiseTrader(BaseZooAgent):
         # Price deviation scaled by aggressiveness
         self._price_dev_ticks = int(self.params.price_deviation_ticks * agg)
 
+        # Flag set by _compute_orders when the cancel action is drawn.
+        # Consumed (and reset) by cancel_orders() the same step.
+        self._cancel_this_step: bool = False
+
     def _compute_orders(self) -> list[Order]:
         """Generate a random action: do nothing, buy, sell, or cancel oldest.
 
@@ -123,31 +127,28 @@ class NoiseTrader(BaseZooAgent):
             return [self._make_random_limit(OrderSide.SELL)]
 
         else:
-            # Cancel oldest outstanding order (if any)
-            # Don't return an order — cancellation is handled via cancel_orders()
-            # But we only want to cancel the oldest, not all
+            # Cancel action: set flag for cancel_orders() to consume this step.
+            # Cancellation is handled via cancel_orders(); no new order emitted.
+            self._cancel_this_step = True
             return []
 
     def cancel_orders(self) -> list[int]:
-        """Cancel the oldest outstanding order with cancel_prob probability.
+        """Cancel the oldest outstanding order when the cancel action was drawn.
 
-        Unlike the base class which cancels all orders, the noise trader
-        only cancels the oldest order, and only when the random roll
-        selects the cancel action.
+        Uses the flag set by _compute_orders() so the cancel decision is made
+        in one place — the categorical roll. This prevents independent
+        double-sampling that would corrupt the intended 10/25/25/40% distribution.
 
         Returns:
             List with 0 or 1 order IDs to cancel.
 
         Source: PLAN Part 4, line 306
         """
-        # Sample whether this step is a cancel action
-        roll = self.rng.random()
-        cancel_threshold = 1.0 - self._prob_cancel
-
-        if roll >= cancel_threshold and self._outstanding_orders:
+        if self._cancel_this_step and self._outstanding_orders:
+            self._cancel_this_step = False
             oldest = self._outstanding_orders.popleft()
             return [oldest]
-
+        self._cancel_this_step = False
         return []
 
     def _make_random_limit(self, side: OrderSide) -> Order:
@@ -186,4 +187,5 @@ class NoiseTrader(BaseZooAgent):
         return self._make_limit_order(side=side, price=price, quantity=quantity)
 
     def _on_reset(self) -> None:
-        """No additional reset needed for noise trader."""
+        """Reset cancel flag."""
+        self._cancel_this_step = False

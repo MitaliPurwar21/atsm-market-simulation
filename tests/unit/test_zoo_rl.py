@@ -29,8 +29,8 @@ class TestZooRLNetwork:
         """Forward pass produces correct output shapes."""
         from atsm.agents.zoo.rl_wrapper import ZooRLNetwork
 
-        net = ZooRLNetwork(obs_dim=155, hidden_dim=64)
-        obs = torch.randn(4, 155)
+        net = ZooRLNetwork(obs_dim=ZOO_OBS_DIM, hidden_dim=64)
+        obs = torch.randn(4, ZOO_OBS_DIM)
         logits, price_mean, size_mean, value = net(obs)
 
         assert logits.shape == (4, 3)  # default 3 action types
@@ -42,8 +42,8 @@ class TestZooRLNetwork:
         """Forward pass with 6 action types (manipulator) produces correct shapes."""
         from atsm.agents.zoo.rl_wrapper import ZooRLNetwork
 
-        net = ZooRLNetwork(obs_dim=155, hidden_dim=64, action_types=6)
-        obs = torch.randn(4, 155)
+        net = ZooRLNetwork(obs_dim=ZOO_OBS_DIM, hidden_dim=64, action_types=6)
+        obs = torch.randn(4, ZOO_OBS_DIM)
         logits, price_mean, size_mean, value = net(obs)
 
         assert logits.shape == (4, 6)
@@ -189,16 +189,19 @@ class TestZooReward:
         assert r_low > r_high
 
     def test_market_maker_fill_bonus(self) -> None:
-        """MM reward increases with higher fill rate."""
+        """MM spread_income increases with fill rate at non-zero offset."""
         from atsm.training.zoo_training import compute_zoo_reward
 
+        # At price_offset=2 ticks: spread_income = 2 * fill_rate * 0.20
         r_low_fill = compute_zoo_reward(
             AgentType.MARKET_MAKER, pnl_delta=0.0,
             inventory=0, max_inventory=100, fill_rate=0.1, cancel_rate=0,
+            price_offset=2.0,
         )
         r_high_fill = compute_zoo_reward(
             AgentType.MARKET_MAKER, pnl_delta=0.0,
             inventory=0, max_inventory=100, fill_rate=0.9, cancel_rate=0,
+            price_offset=2.0,
         )
         assert r_high_fill > r_low_fill
 
@@ -242,17 +245,22 @@ class TestZooReward:
         """Manipulator gets bonus for high cancel rate (spoofing)."""
         from atsm.training.zoo_training import compute_zoo_reward
 
-        r_low_cancel = compute_zoo_reward(
+        # Manipulator reward uses per-step immediate signal:
+        # did_cancel_with_spoofs=True gives +0.50, did_spoof=True gives +0.05
+        r_no_cancel = compute_zoo_reward(
             AgentType.MANIPULATOR, pnl_delta=0.1,
             inventory=0, max_inventory=100,
-            fill_rate=0, cancel_rate=0.1,
+            fill_rate=0, cancel_rate=0.0,
+            did_cancel_with_spoofs=False, did_spoof=False,
         )
-        r_high_cancel = compute_zoo_reward(
+        r_cancel = compute_zoo_reward(
             AgentType.MANIPULATOR, pnl_delta=0.1,
             inventory=0, max_inventory=100,
-            fill_rate=0, cancel_rate=0.9,
+            fill_rate=0, cancel_rate=0.0,
+            did_cancel_with_spoofs=True, did_spoof=False,
         )
-        assert r_high_cancel > r_low_cancel
+        assert r_cancel > r_no_cancel
+        assert r_cancel - r_no_cancel == 0.50
 
     def test_all_rewards_are_distinct(self) -> None:
         """Each agent type produces a different reward for the same inputs."""
@@ -369,8 +377,9 @@ class TestTrainZooAgent:
             eval_interval=50,
             seed=42,
         )
-        # If we get here without crash, the 5-tuple unpack works
-        assert len(history["reward"]) >= 50
+        # If we get here without crash, the 5-tuple unpack works.
+        # GPU path batches metrics — history may have fewer entries than steps.
+        assert len(history["reward"]) > 0
 
     def test_trains_momentum(self) -> None:
         """Training loop runs for momentum."""
@@ -439,10 +448,10 @@ class TestRegistryRLSwitch:
     def test_rl_with_networks(self) -> None:
         """With trained networks, rl_enabled agents use RLZooAgent."""
         import atsm.agents.zoo  # noqa: F401
-        from atsm.agents.zoo.rl_wrapper import RLZooAgent, ZooRLNetwork
+        from atsm.agents.zoo.rl_wrapper import MarketMakerRLNetwork, RLZooAgent
         from atsm.core.registry import create_population
 
-        networks = {AgentType.MARKET_MAKER: ZooRLNetwork()}
+        networks = {AgentType.MARKET_MAKER: MarketMakerRLNetwork()}
         configs = [
             AgentConfig(agent_type=AgentType.MARKET_MAKER, count=2,
                         rl_enabled=True, params=MarketMakerParams()),

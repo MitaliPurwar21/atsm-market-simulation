@@ -185,20 +185,24 @@ def main() -> None:
         _wandb = None
 
     if _wandb is not None and config.wandb_project:
-        _wandb.init(
-            project=config.wandb_project,
-            entity=config.wandb_entity or None,
-            name=config.name,
-            tags=config.tags,
-            config={
-                "seed": config.seed,
-                "market": vars(config.market) if hasattr(config.market, '__dict__') else str(config.market),
-                "student": vars(config.student) if hasattr(config.student, '__dict__') else str(config.student),
-                "teacher_type": config.teacher.type.value,
-                "outer_iterations": config.training.outer_iterations,
-            },
-        )
-        logger.info("W&B initialized: project=%s", config.wandb_project)
+        try:
+            _wandb.init(
+                project=config.wandb_project,
+                entity=config.wandb_entity or None,
+                name=config.name,
+                tags=config.tags,
+                config={
+                    "seed": config.seed,
+                    "market": vars(config.market) if hasattr(config.market, '__dict__') else str(config.market),
+                    "student": vars(config.student) if hasattr(config.student, '__dict__') else str(config.student),
+                    "teacher_type": config.teacher.type.value,
+                    "outer_iterations": config.training.outer_iterations,
+                },
+            )
+            logger.info("W&B initialized: project=%s", config.wandb_project)
+        except Exception as e:
+            logger.warning("W&B init failed (%s) — continuing without experiment tracking", e)
+            _wandb = None
     else:
         _wandb = None
         if config.wandb_project:

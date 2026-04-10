@@ -317,7 +317,7 @@ class MultiAssetMarketEnv(gym.Env):
 
             # Build per-asset observation for this agent's traded asset
             agent_asset_id = getattr(agent, "asset_id", 0)
-            zoo_obs_for_agent = self._build_zoo_observation(agent_asset_id)
+            zoo_obs_for_agent = self._build_zoo_observation(agent_asset_id, agent=agent)
             agent.observe(zoo_obs_for_agent)
 
             # Cancel orders first
@@ -720,19 +720,23 @@ class MultiAssetMarketEnv(gym.Env):
 
         return obs
 
-    def _build_zoo_observation(self, asset_id: int = 0) -> NDArray[np.float64]:
-        """Build a 155-dim observation for a zoo agent trading a specific asset.
+    def _build_zoo_observation(
+        self, asset_id: int = 0, agent: Any | None = None,
+    ) -> NDArray[np.float64]:
+        """Build a 156-dim observation for a zoo agent trading a specific asset.
 
         Each zoo agent sees the order book, price history, and volume for
-        the asset it actually trades, not a hardcoded asset.
+        the asset it actually trades, not a hardcoded asset. The last dim
+        is the agent's normalized inventory.
 
         Args:
             asset_id: Which asset this zoo agent trades.
+            agent: The zoo agent (used for inventory). If None, inventory=0.
 
         Returns:
-            Array of shape (155,).
+            Array of shape (156,).
         """
-        # 148 per-asset + 3 regime one-hot + 4 opponent
+        # 148 per-asset + 3 regime one-hot + 4 opponent + 1 inventory
         asset_obs = self._build_per_asset_observation(asset_id)
 
         regime_onehot = np.zeros(3, dtype=np.float64)
@@ -740,7 +744,21 @@ class MultiAssetMarketEnv(gym.Env):
 
         opponent_obs = self._build_opponent_observation()
 
-        return np.concatenate([asset_obs, regime_onehot, opponent_obs])
+        # Normalized inventory: agent.inventory / max_inventory
+        max_inventory = 100.0  # default
+        inventory_val = 0.0
+        if agent is not None:
+            inventory_val = getattr(agent, "inventory", 0.0)
+            params = getattr(getattr(agent, "config", None), "params", None)
+            if hasattr(params, "max_inventory"):
+                max_inventory = float(params.max_inventory)
+            elif hasattr(params, "max_position"):
+                max_inventory = float(params.max_position)
+        inv_feature = np.array(
+            [inventory_val / max(max_inventory, 1.0)], dtype=np.float64,
+        )
+
+        return np.concatenate([asset_obs, regime_onehot, opponent_obs, inv_feature])
 
     # -----------------------------------------------------------------------
     # History and Portfolio Utilities

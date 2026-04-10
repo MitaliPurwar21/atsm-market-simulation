@@ -528,6 +528,118 @@ class PPOAgent:
             "clip_fraction": total_clip_frac / num_updates,
         }
 
+    def update_from_gpu(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        returns: torch.Tensor,
+    ) -> dict[str, float]:
+        """PPO update from pre-computed GPU tensors (no numpy round-trip).
+
+        Identical PPO logic to update() but skips the numpy→torch→.to(device)
+        path. Used by VectorizedZooSimulator where all rollout data is already
+        on GPU.
+
+        Args:
+            obs: (N, obs_dim) on device.
+            actions: (N, action_dim) on device.
+            log_probs: (N,) old log probabilities on device.
+            advantages: (N,) GAE advantages on device.
+            returns: (N,) discounted returns on device.
+
+        Returns:
+            Dict of training metrics.
+        """
+        cfg = self.config
+        n = obs.shape[0]
+
+        total_policy_loss = 0.0
+        total_value_loss = 0.0
+        total_entropy = 0.0
+        total_approx_kl = 0.0
+        total_clip_frac = 0.0
+        num_updates = 0
+        kl_exceeded = False
+
+        self.network.train()
+
+        for _epoch in range(cfg.update_epochs):
+            if kl_exceeded:
+                break
+            indices = torch.randperm(n, device=obs.device)
+            mb_size = n // cfg.num_minibatches
+
+            for start in range(0, n, mb_size):
+                end = min(start + mb_size, n)
+                idx = indices[start:end]
+
+                b_obs = obs[idx]
+                b_actions = actions[idx]
+                b_log_probs = log_probs[idx]
+                b_adv = advantages[idx]
+                b_ret = returns[idx]
+
+                b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+
+                _, new_log_prob, entropy, new_value, _ = (
+                    self.network.get_action_and_value(b_obs, action=b_actions)
+                )
+
+                log_ratio = new_log_prob - b_log_probs
+                ratio = torch.exp(log_ratio)
+
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1) - log_ratio).mean().item()
+                    clip_frac = (
+                        (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                    )
+
+                if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+                    kl_exceeded = True
+                    break
+
+                surr1 = ratio * b_adv
+                surr2 = (
+                    torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
+                    * b_adv
+                )
+                policy_loss = -torch.min(surr1, surr2).mean()
+
+                new_value = new_value.squeeze(-1)
+                value_loss = 0.5 * ((new_value - b_ret) ** 2).mean()
+                entropy_loss = entropy.mean()
+
+                loss = (
+                    policy_loss
+                    + cfg.value_coeff * value_loss
+                    - cfg.entropy_coeff * entropy_loss
+                )
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(
+                    self.network.parameters(), cfg.max_grad_norm,
+                )
+                self.optimizer.step()
+
+                total_policy_loss += policy_loss.item()
+                total_value_loss += value_loss.item()
+                total_entropy += entropy_loss.item()
+                total_approx_kl += approx_kl
+                total_clip_frac += clip_frac
+                num_updates += 1
+
+        num_updates = max(num_updates, 1)
+        return {
+            "policy_loss": total_policy_loss / num_updates,
+            "value_loss": total_value_loss / num_updates,
+            "entropy": total_entropy / num_updates,
+            "approx_kl": total_approx_kl / num_updates,
+            "clip_fraction": total_clip_frac / num_updates,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Simple MLP Network for CartPole validation (Step 18)
