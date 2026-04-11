@@ -133,13 +133,55 @@ The -0.227 run had `warmup=True` for all 5000 iterations. During warmup the teac
 11. ✅ `outer_loop.py` — added `warmup_max_iters` hard cap: force-exits warmup after 500 iters regardless of Sharpe
 12. ✅ `atsm/core/types.py` — added `warmup_max_iters: int = 500` field to `TeacherConfig` dataclass
 
-**Warmup fix confirmed working:** Test run showed warmup exited at iter 19 (rolling Sharpe=0.288), blend ramped 0→1 by iter 40, teacher fully active from iter ~40 onward. Log label `warmup=True` means warmup_complete=True (confusing but correct).
+**Warmup fix confirmed working:** Test run showed warmup exited at iter 19 (rolling Sharpe=0.288), blend ramped 0→1 by iter 40, teacher fully active from iter ~40 onward.
 
 **Mac memory issue (Session 9):**
 
-After warmup exits, teacher generates large populations (up to 48 agents vs 8 during warmup). Mac 16GB RAM ran out (~26MB free), causing iteration time to degrade from ~2min to 2 hours per 10 iters due to swap. Run killed at iter ~270.
+After warmup exits, teacher generates large populations (up to 48 agents vs 8 during warmup). Mac 16GB RAM ran out (~26MB free), iteration time degraded from ~2min to 2 hours per 10 iters. Run killed at iter ~270.
 
-**Decision: All full training runs to be done on HPC (NYU Greene cluster).** Mac is for smoke tests and debugging only. HPC access pending.
+**Decision: All full training runs to be done on HPC (NYU Greene cluster).** Mac is for smoke tests and debugging only.
+
+---
+
+### Phase 7 — Ishan's new branches + merge (Session 10)
+
+**Ishan pushed two new branches:**
+
+**`ishan` branch** — 6 additional bug fixes on top of existing code:
+- Order ID namespace collision: agent IDs now start at 10M+, reset per episode
+- Bootstrap obs fix: uses next_obs (not pre-step obs) on episode truncation
+- BC trains with Dirichlet mean (softplus+1) instead of softmax
+- CPU manipulator reward: captures action before agent.act() overwrites it
+- Spoof count added to zoo observation (ZOO_OBS_DIM 156→157)
+- GPU GAE zeroes last_gae at episode boundaries
+- Manipulator entropy_coeff overridden to 0.05
+- Welford normalizer uses proper M2/(n-1) sample variance
+- Rolling volatility uses ddof=1
+- Eval summary uses ddof=1 for all std calculations
+- Ghost order purge in cancel_order (improved over Aadi's simple fix)
+- zoo_training_steps 2M→5M, zoo_max_steps 2.5M→6M
+
+**`ishan-gpu` branch** — GPU-vectorized market env (brand new):
+- `vectorized_market.py`, `vectorized_orderbook.py`, `vectorized_price_process.py`, `vectorized_agents.py`
+- 2048 parallel envs on L40S GPU (46GB VRAM)
+- ~117x speedup vs single-env CPU
+- Real order book preserved (fixed-grid, not probabilistic fills)
+- Fully integrated into `outer_loop.py` via `use_gpu_env=True` flag
+- Already showing Sharpe=0.743 at iteration 20 on HPC
+- 15 documented design decisions in `docs/DESIGN_DECISIONS.md`
+- HPC run currently in progress
+
+**Note:** `ishan-gpu` still has `warmup_sharpe_threshold: 0.2` — may not be an issue with 2048-env averaging (Sharpe is much more stable, likely crosses 0.2 quickly). Monitor his HPC log for `Warmup complete at iteration X`.
+
+**Merge done (Session 10):**
+- Merged `origin/ishan` into `aadi-zoo-training`
+- Resolved `orderbook.py` conflict — took Ishan's ghost order purge (strictly better)
+- Fixed `metrics.py` Sortino ddof missed in merge (line 73: `len(returns)` → `len(returns) - 1`)
+- Added `.spyproject/` and `*.backup` to `.gitignore`
+- **212 tests passing** ✅
+- All changes pushed to remote
+
+**Total bugs fixed: 18** (9 original + 3 warmup/session9 + 6 Ishan's ishan branch)
 
 ---
 
@@ -150,15 +192,15 @@ After warmup exits, teacher generates large populations (up to 48 agents vs 8 du
 | Smoke | smoke.yaml | 5 | 0.196 | 13s | ✅ Done |
 | Default (buggy, warmup never exited) | default.yaml | 5000 | -0.227 | 6.9h | ✅ Done |
 | Default (warmup fixed, Mac OOM) | default.yaml | ~270 | n/a | killed | ❌ Killed |
-| HPC full | hpc_full.yaml | ? | ? | killed | ❌ Incomplete |
+| HPC full (Ishan, ishan-gpu branch) | hpc_full.yaml | in progress | 0.743@iter20 | running | 🔄 Running |
 | Zoo RL | zoo_training | 500K/agent | none converged | ~2h | ✅ Done |
 
 ---
 
 ## What Needs to Be Done (In Order)
 
-1. ⬜ **Get HPC access** (NYU Greene) — all real training runs go here
-2. ⬜ **Teacher training on HPC:** `sbatch scripts/hpc/train.sh --config configs/hpc_full.yaml`
+1. 🔄 **Monitor Ishan's HPC run** — check `Warmup complete` appears early, share log when done
+2. ⬜ **Decide on merge strategy** — merge `ishan-gpu` into `aadi-zoo-training` once HPC confirms it works, applying warmup fix on top
 3. ⬜ **No-teacher baseline on HPC:** `sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml`
 4. ⬜ **Compare results** — teacher vs no-teacher is the core paper contribution
 5. ⬜ **Run 5 seeds** (42, 123, 456, 789, 1024) for statistical significance
@@ -173,25 +215,26 @@ After warmup exits, teacher generates large populations (up to 48 agents vs 8 du
 
 ## Key Design Decisions (Paper-Relevant)
 
-- Zoo RL: single `rl_wrapper.py` shared network, reward differentiates behavior (Ishan's design, adopted over Aadi's individual agent approach)
+- Zoo RL: single `rl_wrapper.py` shared network, reward differentiates behavior (Ishan's design)
 - Student: Dirichlet policy (not softmax), portfolio constraints via `project_weights`
 - Teacher: hybrid discrete/continuous (8 Categorical + 19 Gaussian), ZPD reward
 - Warmup: exits when rolling 20-iter Sharpe > 0.0, or after 500 iters max (whichever first)
-- Sortino MAR=0, population divisor (n not n-1) — document in paper
+- GPU env: 2048 parallel envs, fixed-grid order book, one teacher config per outer iter (D6)
+- Sortino MAR=0, ddof=1 (sample std) — document in paper
 - All figures: matplotlib/seaborn only, never plotly
 - Cite: Toth/Almgren 2005 for market impact, NOT Almgren & Chriss 2001
-- Mac is for smoke tests only — all paper results from HPC (episode_length=2500, full agent counts)
+- Mac is for smoke tests only — all paper results from HPC (episode_length=2500)
 
 ---
 
 ## Key Numbers for the Paper (Pre-bugfix, needs reconfirmation on HPC)
 
 - Teacher beats no-teacher: 6/10 scenarios
-- Best Sharpe achieved: 2.37
+- Best Sharpe achieved: 2.37 (pre-bugfix), 0.743 at iter 20 (Ishan HPC, ishan-gpu)
 - Student beats: Buy & Hold, Equal Weight, Risk Parity, Random Policy
 - Momentum baseline still dominates (+1.028) — acknowledged limitation
-- 236 tests passing
-- 12 bugs found and fixed total (9 teammate review + 3 this session)
+- 212 tests passing
+- 18 bugs found and fixed total
 
 ---
 
@@ -199,17 +242,18 @@ After warmup exits, teacher generates large populations (up to 48 agents vs 8 du
 
 ```
 atsm/core/types.py                  — All dataclasses including TeacherConfig
-atsm/core/constants.py              — All constants including WARMUP_SHARPE_THRESHOLD
+atsm/core/constants.py              — All constants
 atsm/agents/zoo/rl_wrapper.py       — Zoo RL v2
 atsm/agents/student/transformer.py  — Student network
 atsm/agents/teacher/ppo_teacher.py  — Teacher network
 atsm/training/outer_loop.py         — Main training loop (warmup fix applied)
+atsm/envs/vectorized_market.py      — GPU vectorized env (ishan-gpu branch)
 scripts/train.py                    — Training CLI
 scripts/hpc/                        — SLURM scripts for HPC
 configs/default.yaml                — Mac debug config (warmup fixed)
 configs/hpc_full.yaml               — HPC full config (episode_length=2500)
 configs/ablation_no_teacher.yaml    — No-teacher baseline
-checkpoints/atsm-default/final.pt   — Latest checkpoint (buggy run, not for paper)
+docs/DESIGN_DECISIONS.md            — GPU env design decisions (ishan-gpu)
 ```
 
 ---
@@ -221,7 +265,7 @@ checkpoints/atsm-default/final.pt   — Latest checkpoint (buggy run, not for pa
 source venv/bin/activate
 
 # Run tests
-PYTHONPATH=. python3 -m pytest tests/ -q
+PYTHONPATH=. python3 -m pytest tests/unit/ -q --timeout=30
 
 # Smoke test (Mac only)
 WANDB_MODE=offline PYTHONPATH=. python3 scripts/train.py --config configs/smoke.yaml
@@ -230,8 +274,8 @@ WANDB_MODE=offline PYTHONPATH=. python3 scripts/train.py --config configs/smoke.
 sbatch scripts/hpc/train.sh --config configs/hpc_full.yaml
 sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml
 
-# Check progress (Mac debug runs)
-tail -f training_teacher.log
+# Check HPC progress
+grep "Outer iter\|Warmup complete" <hpc_log> | head -50
 
 # Evaluate
 WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/hpc_full.yaml --checkpoint checkpoints/atsm-hpc-full/final.pt
