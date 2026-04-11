@@ -66,12 +66,19 @@ echo "--- Step 3: Full pipeline training ---"
 echo "  - Imitation pre-training (BC)"
 echo "  - PPO teacher with LSTM student (truncated BPTT, seq_len=16)"
 echo "  - RL zoo agents (v2) from checkpoints"
+# Use --gpu-env on CUDA to test the VectorizedMarketEnv path
+GPU_ENV_FLAG=""
+if [ "$DEVICE" = "cuda" ]; then
+    GPU_ENV_FLAG="--gpu-env --gpu-batch-size 64"
+    echo "  - GPU-vectorized market env (64 parallel envs for sanity)"
+fi
 python scripts/train.py \
     --config configs/sanity.yaml \
     --device "$DEVICE" \
     --checkpoint-dir "$SANITY_DIR/checkpoints" \
     --zoo-checkpoints "$ZOO_DIR" \
-    --log-level INFO
+    --log-level INFO \
+    $GPU_ENV_FLAG
 echo ""
 
 # Step 4: Verify final checkpoint

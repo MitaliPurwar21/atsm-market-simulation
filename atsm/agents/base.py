@@ -317,7 +317,7 @@ class BaseZooAgent(BaseAgent):
     def _compute_ema(
         self, values: NDArray[np.float64], span: int
     ) -> NDArray[np.float64]:
-        """Compute exponential moving average.
+        """Compute exponential moving average (sequential recurrence).
 
         Args:
             values: Input time series.
@@ -332,6 +332,44 @@ class BaseZooAgent(BaseAgent):
         for i in range(1, len(values)):
             ema[i] = alpha * values[i] + (1 - alpha) * ema[i - 1]
         return ema
+
+    def _compute_ema_final(
+        self, values: NDArray[np.float64], span: int
+    ) -> float:
+        """Compute final EMA value via closed-form weighted dot product.
+
+        Mathematically identical to _compute_ema(values, span)[-1] but
+        avoids the sequential loop. GPU-vectorizable: the weights tensor
+        can be precomputed once and reused across 2048+ parallel envs.
+
+        Derivation: EMA recurrence ema[i] = alpha*x[i] + (1-alpha)*ema[i-1]
+        with ema[0] = x[0] expands to:
+            EMA[T-1] = (1-alpha)^(T-1) * x[0]
+                     + sum_{i=1}^{T-1} alpha * (1-alpha)^(T-1-i) * x[i]
+
+        Args:
+            values: Input time series (length T).
+            span: EMA span (decay factor alpha = 2 / (span + 1)).
+
+        Returns:
+            Final EMA value (scalar).
+        """
+        T = len(values)
+        if T == 0:
+            return 0.0
+        if T == 1:
+            return float(values[0])
+
+        alpha = 2.0 / (span + 1)
+        decay = 1.0 - alpha
+
+        # weights[i] = alpha * decay^(T-1-i) for i >= 1
+        # weights[0] = decay^(T-1) (initialization term, no alpha factor)
+        exponents = np.arange(T - 1, -1, -1, dtype=np.float64)
+        weights = alpha * decay ** exponents
+        weights[0] = decay ** (T - 1)
+
+        return float(weights @ values)
 
     def _compute_rolling_volatility(
         self, prices: NDArray[np.float64], window: int = 20

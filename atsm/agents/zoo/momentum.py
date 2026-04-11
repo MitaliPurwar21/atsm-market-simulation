@@ -102,13 +102,10 @@ class MomentumTrader(BaseZooAgent):
         if np.all(prices == prices[0]):
             return []
 
-        # Compute fast and slow EMAs
-        fast_ema = self._compute_ema(prices, span=self.params.fast_ema_span)
-        slow_ema = self._compute_ema(prices, span=self.params.slow_ema_span)
-
-        # Current EMA values (last element)
-        fast_val = fast_ema[-1]
-        slow_val = slow_ema[-1]
+        # Final EMA values via closed-form dot product (no sequential loop).
+        # GPU-vectorizable: weights precomputed, one matmul across all envs.
+        fast_val = self._compute_ema_final(prices, span=self.params.fast_ema_span)
+        slow_val = self._compute_ema_final(prices, span=self.params.slow_ema_span)
 
         # Signal = (fast - slow) / slow
         if abs(slow_val) < 1e-10:

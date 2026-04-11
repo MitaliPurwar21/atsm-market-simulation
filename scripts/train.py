@@ -62,6 +62,14 @@ def main() -> None:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging level",
     )
+    parser.add_argument(
+        "--gpu-env", action="store_true",
+        help="Use GPU-vectorized market env (VectorizedMarketEnv) for training",
+    )
+    parser.add_argument(
+        "--gpu-batch-size", type=int, default=2048,
+        help="Number of parallel envs for GPU market env (default: 2048)",
+    )
     args = parser.parse_args()
 
     # Setup logging
@@ -236,6 +244,8 @@ def main() -> None:
         student_config=config.student,
         teacher_config=config.teacher,
         trained_zoo_networks=trained_zoo_networks,
+        use_gpu_env=args.gpu_env,
+        gpu_batch_size=args.gpu_batch_size,
     )
     elapsed = time.time() - start
 

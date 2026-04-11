@@ -42,6 +42,7 @@ from atsm.core.types import (
     TeacherConfig, TeacherObservation,
 )
 from atsm.envs.market_env import MultiAssetMarketEnv
+from atsm.envs.vectorized_market import VectorizedMarketEnv
 from atsm.training.ppo import PPOAgent, RolloutBuffer
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,8 @@ def train_outer_loop(
     student_config: StudentConfig | None = None,
     teacher_config: TeacherConfig | None = None,
     trained_zoo_networks: dict | None = None,
+    use_gpu_env: bool = False,
+    gpu_batch_size: int = 2048,
 ) -> dict[str, list[float]]:
     """Run the teacher-student co-training outer loop.
 
@@ -273,21 +276,38 @@ def train_outer_loop(
             )
 
         # --- Step 3: Run student episode ---
-        env = MultiAssetMarketEnv(
-            config=market_config,
-            agent_configs=agent_configs,
-            seed=seed + iteration,
-            trained_zoo_networks=trained_zoo_networks,
-        )
-
-        episode_metrics = _run_student_episode(
-            env=env,
-            network=student_network,
-            ppo_agent=student_agent,
-            ppo_config=student_ppo_config,
-            device=device,
-            student_config=student_config,
-        )
+        if use_gpu_env and device is not None and device.type == "cuda":
+            gpu_env = VectorizedMarketEnv(
+                batch_size=gpu_batch_size,
+                market_config=market_config,
+                agent_configs=agent_configs,
+                trained_zoo_networks=trained_zoo_networks,
+                device=device,
+                seed=seed + iteration,
+            )
+            episode_metrics = _run_student_episode_gpu(
+                env=gpu_env,
+                network=student_network,
+                ppo_agent=student_agent,
+                ppo_config=student_ppo_config,
+                device=device,
+                student_config=student_config,
+            )
+        else:
+            env = MultiAssetMarketEnv(
+                config=market_config,
+                agent_configs=agent_configs,
+                seed=seed + iteration,
+                trained_zoo_networks=trained_zoo_networks,
+            )
+            episode_metrics = _run_student_episode(
+                env=env,
+                network=student_network,
+                ppo_agent=student_agent,
+                ppo_config=student_ppo_config,
+                device=device,
+                student_config=student_config,
+            )
         episode_return = episode_metrics["return"]
         episode_sharpe = episode_metrics["sharpe"]
 
@@ -721,3 +741,203 @@ def _blend_configs(
     agents = teacher_agents if blend_ratio >= 0.5 else easy_agents
 
     return blended_config, agents
+
+
+# ---------------------------------------------------------------------------
+# GPU episode runner
+# ---------------------------------------------------------------------------
+
+
+def _run_student_episode_gpu(
+    env: VectorizedMarketEnv,
+    network: Any,
+    ppo_agent: PPOAgent,
+    ppo_config: PPOConfig,
+    device: torch.device,
+    student_config: StudentConfig | None = None,
+) -> dict[str, float]:
+    """Run student episodes on GPU via VectorizedMarketEnv.
+
+    Runs batch_size parallel episodes, collects rollout data, performs
+    PPO update, and returns MEAN metrics across all episodes.
+
+    The teacher sees mean(sharpe) across batch_size episodes — this gives
+    ~45x lower variance than the single-episode CPU path.
+
+    Args:
+        env: GPU-vectorized market environment.
+        network: Student network (AssetTemporalTransformer).
+        ppo_agent: PPO agent for student updates.
+        ppo_config: PPO configuration.
+        device: Torch device.
+        student_config: Student config for reward shaping overrides.
+
+    Returns:
+        Dict with keys: return, sharpe, sortino, max_drawdown, volatility, win_rate.
+        All values are MEANS across the batch_size parallel episodes.
+    """
+    batch_size = env.batch_size
+    obs = env.reset()  # (B, 769)
+
+    # LSTM state for all envs
+    lstm_state = network.init_lstm_state(batch_size=batch_size, device=device)
+
+    # Rollout storage on GPU
+    episode_length = env.episode_length
+    obs_dim = obs.shape[1]
+    action_dim = env.num_assets + 1  # portfolio weights (assets + cash)
+
+    # Per-env episode tracking
+    episode_returns = torch.zeros(batch_size, device=device)
+    step_returns_list: list[torch.Tensor] = []
+
+    # Rollout buffer — store on GPU, process in BPTT windows
+    seq_len = getattr(ppo_config, 'seq_len', 128)
+    buffer_obs = torch.zeros(episode_length, batch_size, obs_dim, device=device)
+    buffer_actions = torch.zeros(episode_length, batch_size, action_dim, device=device)
+    buffer_log_probs = torch.zeros(episode_length, batch_size, device=device)
+    buffer_rewards = torch.zeros(episode_length, batch_size, device=device)
+    buffer_values = torch.zeros(episode_length, batch_size, device=device)
+    buffer_terminated = torch.zeros(episode_length, batch_size, device=device)
+
+    actual_steps = 0
+
+    for step in range(episode_length):
+        # Student forward pass (batched across all envs)
+        with torch.no_grad():
+            action, log_prob, _, value, new_lstm_state = network.get_action_and_value(
+                obs, lstm_state,
+            )
+
+        # Step environment (all envs in parallel)
+        next_obs, rewards, terminated, truncated, info = env.step(action)
+
+        # Store in buffer
+        buffer_obs[step] = obs
+        buffer_actions[step] = action
+        buffer_log_probs[step] = log_prob
+        buffer_rewards[step] = rewards
+        buffer_values[step] = value.squeeze(-1) if value.dim() > 1 else value
+        buffer_terminated[step] = terminated.float()
+
+        # Track episode metrics
+        episode_returns += rewards
+
+        # Per-step returns for Sharpe computation
+        step_ret = torch.where(
+            env.prev_portfolio_values > 0,
+            (env.portfolio_values - env.prev_portfolio_values) / env.prev_portfolio_values,
+            torch.zeros_like(env.portfolio_values),
+        )
+        step_returns_list.append(step_ret)
+
+        # Detach LSTM state at BPTT boundaries
+        if (step + 1) % seq_len == 0 and new_lstm_state is not None:
+            lstm_state = (
+                new_lstm_state[0].detach(),
+                new_lstm_state[1].detach(),
+            )
+        else:
+            lstm_state = new_lstm_state
+
+        obs = next_obs
+        actual_steps = step + 1
+
+        # Check if ALL envs are done
+        done = terminated | truncated
+        if done.all():
+            break
+
+    # --- GAE computation on GPU ---
+    with torch.no_grad():
+        last_value = network.get_value(obs, lstm_state).squeeze(-1)
+        # For terminated envs, bootstrap value is 0
+        last_value = torch.where(
+            buffer_terminated[actual_steps - 1].bool(),
+            torch.zeros_like(last_value),
+            last_value,
+        )
+
+    # Compute advantages via GAE (vectorized across batch)
+    advantages = torch.zeros(actual_steps, batch_size, device=device)
+    last_gae = torch.zeros(batch_size, device=device)
+
+    for t in reversed(range(actual_steps)):
+        if t == actual_steps - 1:
+            next_non_terminal = 1.0 - buffer_terminated[t]
+            next_value = last_value
+        else:
+            # terminateds[t] = 1 means step t ended the episode.
+            # Matches CPU ppo.py compute_gae: next_non_terminal = 1 - terminateds[t]
+            next_non_terminal = 1.0 - buffer_terminated[t]
+            next_value = buffer_values[t + 1]
+
+        delta = buffer_rewards[t] + ppo_config.gamma * next_value * next_non_terminal - buffer_values[t]
+        last_gae = delta + ppo_config.gamma * ppo_config.gae_lambda * next_non_terminal * last_gae
+        advantages[t] = last_gae
+
+    returns = advantages + buffer_values[:actual_steps]
+
+    # --- PPO update using GPU tensors ---
+    # Flatten (steps, batch) → (steps * batch,) for PPO
+    flat_obs = buffer_obs[:actual_steps].reshape(-1, obs_dim)
+    flat_actions = buffer_actions[:actual_steps].reshape(-1, action_dim)
+    flat_log_probs = buffer_log_probs[:actual_steps].reshape(-1)
+    flat_advantages = advantages.reshape(-1)
+    flat_returns = returns.reshape(-1)
+
+    ppo_agent.update_from_gpu(
+        flat_obs, flat_actions, flat_log_probs, flat_advantages, flat_returns,
+    )
+
+    # --- Compute mean episode metrics across batch ---
+    if step_returns_list:
+        step_returns_tensor = torch.stack(step_returns_list, dim=0)  # (steps, B)
+
+        # Per-env Sharpe
+        mean_r = step_returns_tensor.mean(dim=0)  # (B,)
+        std_r = step_returns_tensor.std(dim=0, correction=1)  # (B,)
+        per_env_sharpe = mean_r / std_r.clamp(min=1e-8) * np.sqrt(252)
+
+        # Per-env Sortino
+        downside = torch.clamp(step_returns_tensor, max=0)
+        downside_std = torch.sqrt((downside ** 2).mean(dim=0))
+        per_env_sortino = torch.where(
+            downside_std > 1e-8,
+            mean_r / downside_std * np.sqrt(252),
+            per_env_sharpe,
+        )
+
+        # Per-env max drawdown
+        cum_returns = torch.cumprod(1.0 + step_returns_tensor, dim=0)
+        running_max = torch.cummax(cum_returns, dim=0).values
+        drawdowns = (running_max - cum_returns) / running_max.clamp(min=1e-12)
+        per_env_max_dd = drawdowns.max(dim=0).values
+
+        # Per-env volatility and win rate
+        per_env_vol = std_r
+        per_env_win_rate = (step_returns_tensor > 0).float().mean(dim=0)
+
+        # Mean across all envs
+        mean_sharpe = float(per_env_sharpe.mean().item())
+        mean_sortino = float(per_env_sortino.clamp(-100, 100).mean().item())
+        mean_max_dd = float(per_env_max_dd.mean().item())
+        mean_vol = float(per_env_vol.mean().item())
+        mean_win_rate = float(per_env_win_rate.mean().item())
+        mean_return = float(episode_returns.mean().item())
+    else:
+        mean_sharpe = 0.0
+        mean_sortino = 0.0
+        mean_max_dd = 0.0
+        mean_vol = 0.0
+        mean_win_rate = 0.0
+        mean_return = 0.0
+
+    return {
+        "return": mean_return,
+        "sharpe": mean_sharpe,
+        "sortino": mean_sortino,
+        "max_drawdown": mean_max_dd,
+        "volatility": mean_vol,
+        "win_rate": mean_win_rate,
+    }
