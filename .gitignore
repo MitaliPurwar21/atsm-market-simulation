@@ -73,3 +73,5 @@ Thumbs.db
 
 # Cloned skills repo (already in .claude/skills)
 claude-scientific-skills/
+.spyproject/
+*.backup
