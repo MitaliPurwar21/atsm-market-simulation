@@ -659,7 +659,11 @@ def train_outer_loop(
         )
         if not warmup_complete and len(student_sharpe_history) >= 20:
             rolling_sharpe = float(np.mean(student_sharpe_history[-20:]))
-            if rolling_sharpe > _warmup_threshold:
+            _warmup_max = (
+                teacher_config.warmup_max_iters if teacher_config is not None
+                else 500
+            )
+            if rolling_sharpe > _warmup_threshold or iteration >= _warmup_max:
                 warmup_complete = True
                 logger.info(
                     "Warmup complete at iteration %d (rolling Sharpe=%.3f)",

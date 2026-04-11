@@ -39,7 +39,8 @@ student:
 
 teacher:
   type: "ppo"
-  warmup_sharpe_threshold: 0.2
+  warmup_sharpe_threshold: 0.0
+  warmup_max_iters: 500
   improvement_weight: 0.5
   difficulty_weight: 0.3
   diversity_weight: 0.2

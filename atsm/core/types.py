@@ -447,7 +447,8 @@ class TeacherConfig:
     """
 
     type: TeacherType = TeacherType.PPO
-    warmup_sharpe_threshold: float = 0.2
+    warmup_sharpe_threshold: float = 0.0
+    warmup_max_iters: int = 500
     improvement_weight: float = 0.5
     difficulty_weight: float = 0.3
     diversity_weight: float = 0.2
