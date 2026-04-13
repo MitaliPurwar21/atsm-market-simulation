@@ -23,8 +23,6 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
-
 from atsm.agents.base import BaseZooAgent
 from atsm.core.registry import register_agent
 from atsm.core.types import (

@@ -19,10 +19,8 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn.functional as F
 
-from atsm.envs.vectorized_orderbook import BID, ASK
-
+from atsm.envs.vectorized_orderbook import ASK, BID
 
 # =====================================================================
 # RL action decode (replicates rl_wrapper.py exactly)

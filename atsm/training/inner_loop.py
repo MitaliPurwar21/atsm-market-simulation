@@ -18,7 +18,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from numpy.typing import NDArray
 
 from atsm.agents.student.reward import RewardCalculator
 from atsm.core.types import PPOConfig

@@ -86,3 +86,35 @@ Decisions made during brainstorming for the full GPU vectorization of the outer 
 - Student network + BPTT checkpointing: 450 MB
 - Zoo networks: 33 MB
 - No memory compromise anywhere — every choice was made for correctness/performance, not to save memory.
+
+## 2026-04-12
+
+### D17: Paper Structure — Rule-Based Zoo for Training, RL Zoo as Robustness Ablation
+
+**Decision:** Train the student against a rule-based zoo only. Use RL zoo as a downstream robustness evaluation, not as a training distribution.
+
+**Rationale:**
+- Frozen RL zoo agents give the student a brittle, opaque training signal: the student ends up learning the idiosyncrasies of specific neural nets rather than compositional adversarial patterns.
+- The teacher's curriculum knobs (manipulator aggressiveness, MR threshold, momentum lookback, correlation floor, shock magnitude) have *interpretable* behavioral consequences on rule-based agents. On frozen RL agents those knobs modulate the environment around a fixed policy — adversity is partially decoupled from teacher intent, weakening the ZPD signal.
+- Real markets use model-based strategies for these roles (Avellaneda-Stoikov MM in production; CTAs run rule-based time-series momentum; stat-arb funds run OU mean-reversion). Rule-based zoo is the *realistic* choice, not a workaround.
+- The zoo RL agents are frozen during student training anyway — we pay all the costs of RL opponents (opacity, overfit-to-training, brittle generalization) and get none of the benefits (adaptivity, Nash-style arms race).
+
+**Paper structure:**
+
+- **Section 3 (Method):** Student-teacher curriculum with rule-based adversaries. Cite canonical strategies:
+  - Market-making: Avellaneda & Stoikov (2008)
+  - Momentum: Moskowitz, Ooi & Pedersen (2012) — time-series momentum
+  - Mean reversion: Ornstein-Uhlenbeck process; Cartea-Jaimungal for optimal trading
+  - Spoofing/manipulation: Cartea, Jaimungal & Wang (2020) spoofing detection
+  - Frame rule-based zoo as realism-motivated.
+- **Section 4 (Main Experiments):** Student convergence curves, ZPD analysis, ablation on teacher reward weights (improvement / difficulty / diversity). All with rule-based zoo.
+- **Section 5 (Robustness Evaluation):** Take the trained student and evaluate against:
+  - (a) Rule-based zoo at harder difficulty (extrapolation)
+  - (b) Frozen RL zoo (out-of-distribution adversary type)
+  - (c) Rule-based zoo with perturbed parameters (stress test)
+  - Claim: student Sharpe holds up across all three — shows generalization, not memorization. Reuses existing zoo RL work as the (b) evaluator.
+- **Discussion:** Acknowledge that training against *frozen* RL opponents in a curriculum-learning setting is underexplored and leave as future work. Note that adaptive (non-frozen) RL opponents introduce multi-agent non-stationarity issues that are outside this paper's scope.
+
+**Implementation impact:** Minimal — ~4 lines in `configs/hpc_full.yaml` (flip `rl_enabled: true` → `false` for market_maker, momentum, mean_reversion, manipulator). Rule-based `_compute_orders()` already exists in each zoo agent. Verify `train_zoo.py` exits cleanly when no RL agents are configured, and confirm `compute_reservation_and_spread()` in `atsm/agents/zoo/market_maker.py` is a real Avellaneda-Stoikov implementation (not a stub) before relying on it.
+
+**What this replaces:** The earlier "hybrid zoo" and "all-RL zoo" options, both rejected. Hybrid adds complexity without paying for it; all-RL introduces brittle opponents that confound the curriculum signal.

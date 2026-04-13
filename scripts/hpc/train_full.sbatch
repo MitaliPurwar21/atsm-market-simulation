@@ -31,6 +31,12 @@ export XDG_CACHE_HOME=/scratch/ig2671/.cache
 export TMPDIR=/scratch/ig2671/tmp
 mkdir -p $TMPDIR $XDG_CACHE_HOME
 
+# Reduce CUDA allocator fragmentation. Prior run (job 5973800) died with
+# ~1.4 GiB "reserved but unallocated" while trying to allocate 938 MiB —
+# classic fragmentation. expandable_segments lets the allocator grow
+# segments instead of failing on near-full memory.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 eval "$(conda shell.bash hook)"
 conda activate /scratch/ig2671/conda_envs/atsm
 
@@ -71,13 +77,17 @@ else
 fi
 
 # --- Step 2+3: BC pre-training + Outer loop with GPU market env ---
-# --gpu-env enables VectorizedMarketEnv (2048 parallel envs on GPU)
-# All zoo agents are RL-based (loaded from zoo_checkpoints/*.pt)
-# GPU utilization stays >50% because:
-#   - 2048 envs × 15 agent network forward passes per step
-#   - Student transformer+LSTM forward pass per step
-#   - PPO update with update_from_gpu (no CPU round-trip)
-#   - Order book matching via GPU cumsum
+# --gpu-env enables VectorizedMarketEnv (1024 parallel envs on GPU)
+# Zoo agents are RULE-BASED per D17 — vectorized Avellaneda-Stoikov /
+# OU / momentum / state-machine paths. No per-agent PPO forward passes
+# during rollout, so rollout is 1-2 big GPU kernels per step instead of
+# 15 tiny ones, which keeps GPU utilisation above NYU's 50% policy
+# threshold (job 6165887 was killed at iter 10 for low util when zoo
+# agents were RL and rollout was dominated by per-agent micro-kernels).
+#
+# GPU-batch-size bumped 512 -> 1024: bf16 autocast in PPO update_from_gpu
+# halves activation memory so the L40S can now run 2x as many parallel
+# envs without re-OOMing in the transformer FFN path.
 RESUME_ARG=""
 LATEST_CKPT=$(ls -t ${CKPT_DIR}/checkpoint_*.pt 2>/dev/null | head -1)
 if [ -n "$LATEST_CKPT" ]; then
@@ -93,7 +103,7 @@ python scripts/train.py \
     --checkpoint-dir checkpoints \
     --zoo-checkpoints "$ZOO_DIR" \
     --gpu-env \
-    --gpu-batch-size 2048 \
+    --gpu-batch-size 1024 \
     --log-level INFO \
     $RESUME_ARG
 

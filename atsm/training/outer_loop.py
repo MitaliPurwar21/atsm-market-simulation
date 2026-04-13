@@ -25,11 +25,11 @@ import torch
 from numpy.typing import NDArray
 
 from atsm.agents.student.reward import RewardCalculator
+from atsm.agents.teacher.bo_teacher import BOTeacher
 from atsm.agents.teacher.config_validator import (
     get_easy_config,
     validate_teacher_config,
 )
-from atsm.agents.teacher.bo_teacher import BOTeacher
 from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
 from atsm.agents.teacher.reward import TeacherRewardCalculator
 from atsm.core.constants import (
@@ -38,8 +38,13 @@ from atsm.core.constants import (
     WARMUP_SHARPE_THRESHOLD,
 )
 from atsm.core.types import (
-    AgentType, MarketConfig, PPOConfig, Shock, StudentConfig,
-    TeacherConfig, TeacherObservation,
+    AgentType,
+    MarketConfig,
+    PPOConfig,
+    Shock,
+    StudentConfig,
+    TeacherConfig,
+    TeacherObservation,
 )
 from atsm.envs.market_env import MultiAssetMarketEnv
 from atsm.envs.vectorized_market import VectorizedMarketEnv

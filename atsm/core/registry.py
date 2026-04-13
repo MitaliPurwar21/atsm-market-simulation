@@ -21,7 +21,7 @@ import logging
 from typing import Any
 
 from atsm.core.interfaces import BaseAgent
-from atsm.core.types import AgentConfig, AgentID, AgentType
+from atsm.core.types import AgentConfig, AgentID
 
 logger = logging.getLogger(__name__)
 

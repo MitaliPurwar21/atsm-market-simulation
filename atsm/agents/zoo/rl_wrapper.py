@@ -34,13 +34,13 @@ from torch.distributions import Categorical, Normal
 
 from atsm.agents.base import BaseZooAgent
 from atsm.core.types import (
+    ZOO_OBS_DIM,
     AgentConfig,
     AgentID,
     AgentType,
     AssetID,
     Order,
     OrderSide,
-    ZOO_OBS_DIM,
 )
 
 logger = logging.getLogger(__name__)

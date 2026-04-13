@@ -18,13 +18,10 @@ from atsm.core.types import (
     AgentID,
     AgentType,
     AssetID,
-    EpisodeMetrics,
-    ExperimentConfig,
     MarketConfig,
     Order,
     OrderID,
     TeacherConfig,
-    Trade,
 )
 
 # ---------------------------------------------------------------------------

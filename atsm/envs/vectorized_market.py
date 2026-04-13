@@ -29,25 +29,15 @@ from atsm.core.constants import (
     DSR_DENOMINATOR_CLAMP,
     DSR_ETA,
     MIN_TRADE_FRACTION,
-    ORDERBOOK_SEED_LEVELS,
-    ORDERBOOK_SEED_QUANTITY,
     TURNOVER_PENALTY_LAMBDA,
 )
 from atsm.core.types import (
+    STUDENT_OBS_DIM,
+    ZOO_OBS_DIM,
     AgentConfig,
     AgentType,
     MarketConfig,
-    Shock,
-    STUDENT_OBS_DIM,
-    ZOO_OBS_DIM,
 )
-from atsm.envs.vectorized_orderbook import (
-    ASK,
-    BID,
-    USABLE_LEVELS,
-    VectorizedOrderBook,
-)
-from atsm.envs.vectorized_price_process import VectorizedPriceProcess
 from atsm.envs.vectorized_agents import (
     ManipulatorState,
     compute_institutional_actions,
@@ -59,6 +49,12 @@ from atsm.envs.vectorized_agents import (
     decode_zoo_rl_actions,
     precompute_ema_weights,
 )
+from atsm.envs.vectorized_orderbook import (
+    ASK,
+    BID,
+    VectorizedOrderBook,
+)
+from atsm.envs.vectorized_price_process import VectorizedPriceProcess
 
 logger = logging.getLogger(__name__)
 
@@ -346,13 +342,12 @@ class VectorizedMarketEnv:
         agent_actions = self._compute_all_agent_actions(prices)
 
         # Then submit in random shuffled order (sequential per agent, parallel across envs)
+        # Convert to Python list once (1 GPU→CPU sync) instead of .item() per iteration
         perm = torch.randperm(
             self._total_zoo_agents + 1,  # +1 for student
-            device=self.device,
-        )
+        ).tolist()
 
-        for perm_idx in range(len(perm)):
-            agent_idx = perm[perm_idx].item()
+        for agent_idx in perm:
 
             if agent_idx == self._student_idx:
                 # Student processed separately below
@@ -624,7 +619,7 @@ class VectorizedMarketEnv:
         prices: torch.Tensor,
     ) -> None:
         """Submit an agent's orders to the order book."""
-        asset = action["asset"][0].item()
+        asset = int(action["asset"][0])
 
         if action["type"] == "mm_dual":
             # Market maker: two limit orders (bid + ask)
@@ -656,19 +651,25 @@ class VectorizedMarketEnv:
             is_market = action.get("is_market_order",
                 torch.zeros(self.batch_size, device=self.device, dtype=torch.bool))
 
-            # Market orders
+            # Market orders — batched buy/sell split (no per-env loop)
             if is_market.any():
-                mkt_qty = action["size"] * is_market.float()
-                for b in range(self.batch_size):
-                    if is_market[b] and has_order[b]:
-                        filled, _, _ = self.order_book.match_market_order(
-                            asset=asset, side=side[b].item(),
-                            qty=mkt_qty[b:b+1], fee_rate=self.fee_rate,
-                        )
-                        if side[b].item() == BID:
-                            self.inventories[b, agent_idx, asset] += filled[0]
-                        else:
-                            self.inventories[b, agent_idx, asset] -= filled[0]
+                mkt_qty = action["size"] * is_market.float() * has_order.float()
+                buy_mkt = is_market & has_order & (side == BID)
+                sell_mkt = is_market & has_order & (side == ASK)
+
+                if buy_mkt.any():
+                    filled, _, _ = self.order_book.match_market_order(
+                        asset=asset, side=BID,
+                        qty=mkt_qty * buy_mkt.float(), fee_rate=self.fee_rate,
+                    )
+                    self.inventories[:, agent_idx, asset] += filled
+
+                if sell_mkt.any():
+                    filled, _, _ = self.order_book.match_market_order(
+                        asset=asset, side=ASK,
+                        qty=mkt_qty * sell_mkt.float(), fee_rate=self.fee_rate,
+                    )
+                    self.inventories[:, agent_idx, asset] -= filled
 
             # Limit orders — handle BUY and SELL envs separately since
             # different envs may have different sides (e.g. momentum: some

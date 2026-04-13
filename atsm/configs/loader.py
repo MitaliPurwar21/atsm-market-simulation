@@ -9,13 +9,12 @@ Source: PLAN Part 14, Step 36
 from __future__ import annotations
 
 import logging
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import yaml
-
-from dataclasses import fields as dataclass_fields
 
 from atsm.core.types import (
     AgentConfig,

@@ -7,7 +7,9 @@
 #   2. gamma=0.997 — 333-step horizon captures multi-regime dynamics
 #   3. seq_len=128 — LSTM BPTT covers discount horizon for regime patterns
 #   4. PPO update_epochs=4 — prevents policy overfitting to single batch
-#   5. 8 minibatches — stable gradients (2500/128=19 chunks, ~2-3 per batch)
+#   5. 16 minibatches — halves minibatch size vs 8 to fit transformer
+#      activations on 46 GB L40S at gpu_batch_size=512. Same samples per
+#      epoch, same algorithm, just more gradient steps per PPO update.
 #   6. target_kl=0.015 — Dirichlet KL naturally higher, avoid early stopping
 #   7. Imitation 300 epochs — strong warm start without expert lock-in
 #   8. Teacher burn_in=100 — engage curriculum after BC warm start
@@ -89,22 +91,22 @@ teacher:
 agents:
   - agent_type: "market_maker"
     count: 3
-    rl_enabled: true
+    rl_enabled: false   # D17: rule-based zoo for training (Avellaneda-Stoikov/OU/momentum/state-machine); RL zoo reserved for robustness ablation
     aggressiveness: 1.0
 
   - agent_type: "momentum"
     count: 3
-    rl_enabled: true
+    rl_enabled: false   # D17: rule-based zoo for training (Avellaneda-Stoikov/OU/momentum/state-machine); RL zoo reserved for robustness ablation
     aggressiveness: 1.0
 
   - agent_type: "mean_reversion"
     count: 2
-    rl_enabled: true
+    rl_enabled: false   # D17: rule-based zoo for training (Avellaneda-Stoikov/OU/momentum/state-machine); RL zoo reserved for robustness ablation
     aggressiveness: 1.0
 
   - agent_type: "manipulator"
     count: 1
-    rl_enabled: true
+    rl_enabled: false   # D17: rule-based zoo for training (Avellaneda-Stoikov/OU/momentum/state-machine); RL zoo reserved for robustness ablation
     aggressiveness: 1.0
 
   - agent_type: "noise"
@@ -124,7 +126,7 @@ ppo:
   value_coeff: 0.5
   gae_lambda: 0.95
   gamma: 0.997                  # 333-step horizon for regime-aware decisions
-  num_minibatches: 8
+  num_minibatches: 16
   update_epochs: 4
   max_grad_norm: 0.5
   rollout_length: 2500          # matches episode_length (1 episode per PPO update)

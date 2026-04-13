@@ -509,7 +509,7 @@ class VectorizedOrderBook:
                 self.levels[:, asset, opp_side, o:o + max_cross] -= per_level_fill
                 self.levels[:, asset, opp_side, o:o + max_cross].clamp_(min=0)
 
-            # Rest unfilled remainder — batched
+            # Rest unfilled remainder — scatter_add_ (no Python loop)
             rest_mask = remaining_qty > 1e-12
             if rest_mask.any():
                 if side == BID:
@@ -518,13 +518,11 @@ class VectorizedOrderBook:
                     rest_level = (torch.round((price_rounded - anchors) / self.tick_size).long() - 1 + o)
                 rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)
 
-                # Scatter-add resting qty into levels and agent_resting
-                for b_idx in rest_mask.nonzero(as_tuple=False).squeeze(1):
-                    b = b_idx.item()
-                    rl = rest_level[b].item()
-                    rq = remaining_qty[b].item()
-                    self.levels[b, asset, side, rl] += rq
-                    self.agent_resting[b, agent_idx, asset, side, rl] += rq
+                rest_qty = remaining_qty * rest_mask.float()
+                idx = rest_level.unsqueeze(1)  # (B, 1)
+                src = rest_qty.unsqueeze(1)     # (B, 1)
+                self.levels[:, asset, side, :].scatter_add_(1, idx, src)
+                self.agent_resting[:, agent_idx, asset, side, :].scatter_add_(1, idx, src)
 
             return filled_qty, vwap_out, fee_out
 

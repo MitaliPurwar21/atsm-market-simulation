@@ -20,7 +20,6 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-import numpy as np
 from sortedcontainers import SortedDict
 
 from atsm.core.constants import (

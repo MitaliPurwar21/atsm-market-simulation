@@ -52,7 +52,6 @@ from atsm.core.types import (
     Order,
     OrderSide,
     OrderType,
-    Regime,
     Trade,
 )
 from atsm.envs.orderbook import OrderBook

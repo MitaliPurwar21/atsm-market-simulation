@@ -583,39 +583,62 @@ class PPOAgent:
 
                 b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
 
-                _, new_log_prob, entropy, new_value, _ = (
-                    self.network.get_action_and_value(b_obs, action=b_actions)
-                )
-
-                log_ratio = new_log_prob - b_log_probs
-                ratio = torch.exp(log_ratio)
-
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1) - log_ratio).mean().item()
-                    clip_frac = (
-                        (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                # bf16 mixed precision for the forward + loss. bf16 has the
+                # same dynamic range as fp32 (only less mantissa precision),
+                # so no GradScaler is needed — this is the standard PyTorch
+                # mixed-precision pattern. On L40S this ~halves activation
+                # memory in the transformer FFN (the exact layer that OOM'd
+                # in job 5973800) and gives ~2x matmul throughput, which
+                # also raises GPU utilisation by shrinking the idle time
+                # between minibatches when ``num_minibatches`` is high.
+                # Backward runs outside the autocast context: autograd
+                # propagates through the cached bf16 graph and writes leaf
+                # gradients in the parameter dtype (fp32).
+                with torch.amp.autocast(
+                    device_type=obs.device.type, dtype=torch.bfloat16,
+                ):
+                    _, new_log_prob, entropy, new_value, _ = (
+                        self.network.get_action_and_value(b_obs, action=b_actions)
                     )
 
-                if cfg.target_kl is not None and approx_kl > cfg.target_kl:
-                    kl_exceeded = True
-                    break
+                    log_ratio = new_log_prob - b_log_probs
+                    ratio = torch.exp(log_ratio)
 
-                surr1 = ratio * b_adv
-                surr2 = (
-                    torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
-                    * b_adv
-                )
-                policy_loss = -torch.min(surr1, surr2).mean()
+                    with torch.no_grad():
+                        # Upcast to fp32 for the KL diagnostic. ``approx_kl =
+                        # (ratio - 1) - log_ratio`` is a catastrophic-
+                        # cancellation formula: at target_kl magnitudes
+                        # (~0.01-0.02) bf16's ~3-decimal mantissa is below
+                        # the signal level and the early-stop trigger
+                        # becomes unreliable. The upcast is free — we're
+                        # in no_grad and these are scalar reductions.
+                        log_ratio_f32 = log_ratio.float()
+                        ratio_f32 = ratio.float()
+                        approx_kl = ((ratio_f32 - 1) - log_ratio_f32).mean().item()
+                        clip_frac = (
+                            (torch.abs(ratio_f32 - 1.0) > cfg.clip_eps).float().mean().item()
+                        )
 
-                new_value = new_value.squeeze(-1)
-                value_loss = 0.5 * ((new_value - b_ret) ** 2).mean()
-                entropy_loss = entropy.mean()
+                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+                        kl_exceeded = True
+                        break
 
-                loss = (
-                    policy_loss
-                    + cfg.value_coeff * value_loss
-                    - cfg.entropy_coeff * entropy_loss
-                )
+                    surr1 = ratio * b_adv
+                    surr2 = (
+                        torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
+                        * b_adv
+                    )
+                    policy_loss = -torch.min(surr1, surr2).mean()
+
+                    new_value = new_value.squeeze(-1)
+                    value_loss = 0.5 * ((new_value - b_ret) ** 2).mean()
+                    entropy_loss = entropy.mean()
+
+                    loss = (
+                        policy_loss
+                        + cfg.value_coeff * value_loss
+                        - cfg.entropy_coeff * entropy_loss
+                    )
 
                 self.optimizer.zero_grad()
                 loss.backward()

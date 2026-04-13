@@ -10,7 +10,6 @@ Source: PLAN Part 9, lines 738-820; Part 14, Steps 29-31
 from __future__ import annotations
 
 import logging
-import math
 
 import numpy as np
 from numpy.typing import NDArray

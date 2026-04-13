@@ -19,7 +19,9 @@ import torch
 from atsm.core.constants import (
     CRISIS_CORRELATION_FLOOR,
     GBM_DT,
+    HIGHAM_CONVERGENCE_TOL,
     HIGHAM_EPSILON,
+    HIGHAM_MAX_ITERATIONS,
     REGIME_CORRELATION_MULTIPLIER,
     REGIME_DRIFT_MULTIPLIER,
     REGIME_VOLATILITY_MULTIPLIER,
@@ -32,6 +34,58 @@ logger = logging.getLogger(__name__)
 BULL: int = 0
 BEAR: int = 1
 CRISIS: int = 2
+
+
+def _higham_nearest_correlation_torch(
+    raw_matrix: torch.Tensor,
+    max_iterations: int = HIGHAM_MAX_ITERATIONS,
+    tol: float = HIGHAM_CONVERGENCE_TOL,
+    epsilon: float = HIGHAM_EPSILON,
+) -> torch.Tensor:
+    """GPU port of ``atsm.envs.price_process.higham_nearest_correlation``.
+
+    Alternating projections (Higham 2002) between the PSD cone and the
+    unit-diagonal set with Dykstra's correction. Must match the CPU
+    reference numerically; see tests/unit for parity checks.
+    """
+    n = raw_matrix.shape[0]
+    device = raw_matrix.device
+    orig_dtype = raw_matrix.dtype
+    # Higham is numerically sensitive — run in float64 then cast back.
+    # Pass device explicitly so a CPU tensor input still produces a
+    # device-consistent computation (eye_n below lives on `device`).
+    X = raw_matrix.to(device=device, dtype=torch.float64).clone()
+    Y = X.clone()
+    delta_S = torch.zeros_like(X)
+    eye_n = torch.eye(n, device=device, dtype=torch.float64)
+
+    for _ in range(max_iterations):
+        # Dykstra's correction
+        R = X - delta_S
+
+        # Project onto PSD cone: zero out negative eigenvalues.
+        eigenvalues, eigenvectors = torch.linalg.eigh(R)
+        eigenvalues = torch.clamp(eigenvalues, min=0.0)
+        X_new = (eigenvectors * eigenvalues.unsqueeze(-2)) @ eigenvectors.transpose(-1, -2)
+
+        delta_S = X_new - R
+
+        # Project onto unit-diagonal set.
+        Y_prev = Y
+        Y = X_new.clone()
+        Y.diagonal().fill_(1.0)
+
+        # Frobenius-norm convergence check.
+        if torch.linalg.norm(Y - Y_prev) < tol:
+            break
+
+        X = Y.clone()
+
+    # Strict PD: nudge the diagonal, then renormalize to unit diagonal.
+    result = Y + epsilon * eye_n
+    d = torch.sqrt(torch.diag(result))
+    result = result / torch.outer(d, d)
+    return result.to(dtype=orig_dtype)
 
 
 class VectorizedPriceProcess:
@@ -87,9 +141,14 @@ class VectorizedPriceProcess:
                 num_assets, device=self.device, dtype=torch.float32,
             )
         else:
-            self.base_corr = correlation_matrix.to(
+            # Match CPU FundamentalPriceProcess.__init__: project the
+            # user-supplied correlation matrix to the nearest valid PSD
+            # correlation once at init so downstream code always works
+            # with a well-formed matrix.
+            raw = correlation_matrix.to(
                 device=self.device, dtype=torch.float32,
             )
+            self.base_corr = _higham_nearest_correlation_torch(raw)
 
         # Default transition matrix from master plan (matches CPU RegimeStateMachine)
         if transition_matrix is None:
@@ -218,7 +277,20 @@ class VectorizedPriceProcess:
         return corr
 
     def _safe_cholesky(self, corr: torch.Tensor) -> torch.Tensor:
-        """Compute Cholesky with fallback to identity on failure.
+        """Compute Cholesky, projecting via Higham if the matrix is not PSD.
+
+        Mirrors the 3-tier fallback in the CPU reference
+        ``atsm.envs.price_process.FundamentalPriceProcess._compute_cholesky``:
+
+        1. Direct ``torch.linalg.cholesky``.
+        2. On failure, project onto the nearest valid correlation matrix
+           (Higham 2002) and retry.
+        3. Only if step 2 still fails, fall back to identity with an
+           ERROR log — this path should never be hit for realistic inputs.
+
+        The previous GPU implementation skipped step 2 entirely and always
+        fell through to identity, silently replacing the correlated price
+        process with uncorrelated unit-variance noise.
 
         Args:
             corr: (num_assets, num_assets) correlation matrix.
@@ -226,21 +298,25 @@ class VectorizedPriceProcess:
         Returns:
             (num_assets, num_assets) lower-triangular Cholesky factor.
         """
-        # Add small epsilon for strict PSD (matches CPU higham)
-        corr = corr + HIGHAM_EPSILON * torch.eye(
-            self.num_assets, device=self.device, dtype=torch.float32,
-        )
-        # Re-normalize diagonal
-        d = torch.sqrt(torch.diag(corr))
-        corr = corr / torch.outer(d, d)
-
         try:
             return torch.linalg.cholesky(corr)
         except torch._C._LinAlgError:
-            logger.warning("Cholesky failed, using identity")
-            return torch.eye(
-                self.num_assets, device=self.device, dtype=torch.float32,
+            logger.warning(
+                "Correlation matrix not PSD, applying Higham projection",
             )
+            projected = _higham_nearest_correlation_torch(corr)
+            try:
+                return torch.linalg.cholesky(projected)
+            except torch._C._LinAlgError:
+                logger.error(
+                    "Cholesky failed after Higham projection; "
+                    "falling back to identity matrix",
+                )
+                return torch.eye(
+                    self.num_assets,
+                    device=self.device,
+                    dtype=torch.float32,
+                )
 
     def _update_cholesky_all(self) -> None:
         """Recompute Cholesky factors for all envs based on current regimes."""

@@ -26,16 +26,10 @@ import polars as pl
 from numpy.typing import NDArray
 
 from atsm.core.constants import EVAL_SEEDS
-from atsm.core.types import AgentConfig, EpisodeMetrics, MarketConfig
+from atsm.core.types import EpisodeMetrics
 from atsm.evaluation.baselines import BaselineStrategy, get_all_baselines
 from atsm.evaluation.metrics import (
-    annualized_sharpe,
-    annualized_sortino,
     compute_episode_metrics,
-    compute_evaluation_summary,
-    max_drawdown,
-    robustness_gap,
-    total_return,
 )
 from atsm.evaluation.stress import StressScenario, get_all_stress_scenarios
 

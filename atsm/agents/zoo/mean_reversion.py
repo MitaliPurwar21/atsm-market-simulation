@@ -12,8 +12,6 @@ Aggressiveness: z_threshold = base_z * (1 - 0.3 * aggressiveness)
 
 from __future__ import annotations
 
-import numpy as np
-
 from atsm.agents.base import BaseZooAgent
 from atsm.core.registry import register_agent
 from atsm.core.types import (

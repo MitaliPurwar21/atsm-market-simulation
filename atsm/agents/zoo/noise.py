@@ -12,8 +12,6 @@ Uses per-agent RNG (self.rng) — never global np.random.
 
 from __future__ import annotations
 
-import numpy as np
-
 from atsm.agents.base import BaseZooAgent
 from atsm.core.registry import register_agent
 from atsm.core.types import (

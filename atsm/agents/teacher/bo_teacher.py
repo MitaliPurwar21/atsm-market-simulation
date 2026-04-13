@@ -17,16 +17,6 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from atsm.core.constants import (
-    AGGRESSIVENESS_MAX,
-    AGGRESSIVENESS_MIN,
-    FEE_RATE_MAX,
-    FEE_RATE_MIN,
-    SHOCK_MAGNITUDE_MAX,
-    SHOCK_MAGNITUDE_MIN,
-    VOLATILITY_SCALE_MAX,
-    VOLATILITY_SCALE_MIN,
-)
 from atsm.core.types import TEACHER_CONTINUOUS_DIM, TEACHER_DISCRETE_DIMS
 
 logger = logging.getLogger(__name__)
