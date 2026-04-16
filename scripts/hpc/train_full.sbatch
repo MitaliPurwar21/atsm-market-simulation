@@ -63,7 +63,7 @@ export ATSM_CHAIN_DEPTH="${ATSM_CHAIN_DEPTH:-0}"
 export ATSM_CHAIN_MAX="${ATSM_CHAIN_MAX:-200}"
 
 eval "$(conda shell.bash hook)"
-conda activate /scratch/at7095/conda_envs/atsm
+source /share/apps/anaconda3/2025.06/etc/profile.d/conda.sh && conda activate base
 
 # W&B experiment tracking (optional — training continues without it)
 [ -f /scratch/at7095/.wandb_env ] && source /scratch/at7095/.wandb_env
