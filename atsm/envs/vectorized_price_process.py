@@ -214,6 +214,60 @@ class VectorizedPriceProcess:
         self.step_count: int = 0
 
     # ------------------------------------------------------------------
+    # Reconfigure (in-place; keeps all GPU buffers allocated)
+    # ------------------------------------------------------------------
+
+    def reconfigure(
+        self,
+        drifts: list[float],
+        volatilities: list[float],
+        correlation_matrix: torch.Tensor | None = None,
+        shocks: list[Shock] | None = None,
+        seed: int | None = None,
+    ) -> None:
+        """Update base parameters in-place without reallocating buffers.
+
+        Preserves batch_size, num_assets, transition_matrix, regime lookup
+        tables, and all per-env state tensors (prices/regimes/cholesky/
+        shock state). Caller is expected to call ``reset()`` after this.
+        """
+        if len(drifts) != self.num_assets:
+            raise ValueError(
+                f"drifts length {len(drifts)} != num_assets {self.num_assets}"
+            )
+        if len(volatilities) != self.num_assets:
+            raise ValueError(
+                f"volatilities length {len(volatilities)} != num_assets "
+                f"{self.num_assets}"
+            )
+
+        new_drifts = torch.as_tensor(
+            drifts, device=self.device, dtype=torch.float32,
+        )
+        new_vols = torch.as_tensor(
+            volatilities, device=self.device, dtype=torch.float32,
+        )
+        self.base_drifts.copy_(new_drifts)
+        self.base_vols.copy_(new_vols)
+
+        if correlation_matrix is None:
+            self.base_corr.copy_(
+                torch.eye(
+                    self.num_assets, device=self.device, dtype=torch.float32,
+                )
+            )
+        else:
+            raw = correlation_matrix.to(
+                device=self.device, dtype=torch.float32,
+            )
+            projected = _higham_nearest_correlation_torch(raw)
+            self.base_corr.copy_(projected)
+
+        self._shocks = list(shocks) if shocks else []
+        if seed is not None:
+            self._gen.manual_seed(seed)
+
+    # ------------------------------------------------------------------
     # Reset
     # ------------------------------------------------------------------
 

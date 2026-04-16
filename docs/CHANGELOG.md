@@ -1,5 +1,113 @@
 # Changelog
 
+## 2026-04-16: GPU env LRU cache capacity 16 → 5 (ishan-gpu)
+
+### Context
+HPC runs were being killed by NYU at ~2.5 hr into outer-loop training. Kill attributed to <50% GPU utilization, but root cause was allocator fragmentation stalls: the teacher explores a wide num_agents distribution and the cache (cap=16) accumulated 10+ distinct env instances × ~1 GB each. With rollout buffers (~7.6 GB), student model + optimizer (~4-6 GB), and LRU at 16 GB, the 46 GB L40S ran tight enough that `cudaMalloc` segment growth blocked the training stream long enough for util to drop below 50%.
+
+### Fix
+Drop `_GPU_ENV_CACHE_CAPACITY` 16 → 5. Saves ~11 GB peak memory, eliminates fragmentation stalls. Miss rate rises to ~50% (based on ~10 unique num_agents per 200 iters); each miss is a ~200-500 ms env rebuild. Total extra wall-clock over 30 K iters: ~1 hr (trivial vs the current failure mode).
+
+### Correctness
+Zero impact. Cache is pure speed optimization — envs rebuild on miss, reconfigure on hit, produce identical trajectories either way.
+
+### Files
+- `atsm/training/outer_loop.py` — `_GPU_ENV_CACHE_CAPACITY: int = 5`
+- `tests/unit/test_phase8.py` — updated target_kl assertion
+
+### Validation
+- 306/306 unit tests pass.
+
+---
+
+## 2026-04-16: Disable target_kl in hpc config (ishan-gpu)
+
+### Context
+After PPO metric-sync batching, the only remaining per-minibatch `.item()` was the `target_kl` early-stop check (gated by `cfg.target_kl is not None`). With `target_kl=0.015` in `configs/hpc_full.yaml`, that's still ~64 syncs per PPO update (16 mb × 4 epochs).
+
+### Fix
+Set `target_kl: null` in `configs/hpc_full.yaml`. CleanRL default. Updates remain bounded by `clip_eps=0.2`, which is the primary stability mechanism in clipped-surrogate PPO. Early-stop via KL is a secondary safety net rarely needed when clip_eps is reasonable.
+
+### Result
+~64 syncs/update → **1 sync/update** (final terminal `torch.stack(...).cpu().tolist()` only).
+
+### Files
+- `configs/hpc_full.yaml`
+
+---
+
+## 2026-04-16: IOC fast-path sync removal (ishan-gpu)
+
+### Context
+`VectorizedOrderBook.submit_ioc_order` fast path (uniform offsets) had a surviving `.max().item()` at line 687 that sized the crossing slice dynamically. Forced a GPU→CPU sync every IOC submission. The sibling `submit_limit_order` fast path already used fixed-width `USABLE_LEVELS` + `valid_mask` to avoid this (2026-04-10 D10 fix) — IOC was never updated.
+
+### Fix
+Mirror the limit-order pattern: slice `USABLE_LEVELS`-wide, mask unused levels via `level_idx < max_cross_per_env`, multiply through. One extra kernel launch in the ~4× wider elementwise ops, but zero sync.
+
+### Files
+- `atsm/envs/vectorized_orderbook.py` — `submit_ioc_order` uniform path.
+
+### Validation
+- 104/104 orderbook + vectorized tests pass.
+
+---
+
+## 2026-04-16: PPO metric-sync batching (ishan-gpu)
+
+### Context
+NYU HPC kept killing jobs for <50% GPU utilisation. Audit of `atsm/training/ppo.py` found ~256 `.item()` GPU→CPU syncs per PPO update (16 minibatches × 4 epochs × 4 scalars: `approx_kl`, `clip_frac`, `policy_loss`, `value_loss`, `entropy_loss`). Every sync blocks the GPU pipeline waiting for a scalar read; with num_minibatches bumped 8→16 for memory, sync count doubled and util dropped.
+
+### Fix
+- Replaced Python float accumulators with 0-d GPU tensors in both `update()` paths (standard + LSTM sequence) and `update_from_gpu()`.
+- `policy_loss`, `value_loss`, `entropy_loss`, `clip_frac`, `approx_kl` accumulated via `acc += x.detach()` — no sync.
+- Single `torch.stack(...).cpu().tolist()` at end of update → **1 sync per update** instead of ~256.
+- KL `.item()` kept only when `cfg.target_kl is not None` (early-stop needs CPU int). With `target_kl=0.015` default, this is ~64 syncs/update (still a 4× reduction). If user sets `target_kl=None`, drops to 1 sync.
+
+### Why
+Each `.item()` = 1 CUDA stream sync. 256/update × hundreds of updates/hour = dominant idle source. Accumulating on GPU defers the stall to a single batched sync at the end.
+
+### Files
+- `atsm/training/ppo.py` — `update()` lines ~332-536, `update_from_gpu()` lines ~555-664
+
+### Validation
+- 13/13 PPO unit tests pass (`pytest tests/unit/ -k ppo`).
+- No behaviour change — KL early-stop semantics preserved when `target_kl` is set.
+
+---
+
+## 2026-04-13: GPU env reuse + sync batching (ishan-gpu)
+
+### Context
+After the D17 + bf16 fixes, HPC runs still averaged well below NYU's 50% GPU utilisation threshold (12 attempted `atsm_train` jobs, 0 successful). Profiling pinpointed two remaining idle sources in the outer loop:
+
+1. `VectorizedMarketEnv` was rebuilt every outer iteration (`atsm/training/outer_loop.py:285`). Each construction allocates the order book (`agent_resting: (1024, num_agents, 5, 2, 400)`), inventories, price/volume/return histories, price process state (incl. Higham PSD projection + Cholesky), and manipulator state on GPU. At 30K iterations this amounts to tens of thousands of multi-hundred-MB allocation/free cycles, stalling the GPU between episodes.
+2. End-of-episode metric aggregation in `_run_student_episode_gpu` called `.item()` six separate times, forcing six independent GPU→CPU syncs per iteration.
+
+### Changes
+
+**1. Env reuse via LRU cache (`atsm/envs/vectorized_price_process.py`, `atsm/envs/vectorized_market.py`, `atsm/training/outer_loop.py`):**
+- `VectorizedPriceProcess.reconfigure(drifts, volatilities, correlation_matrix, shocks, seed)` updates base parameters in-place (`.copy_()` into existing `base_drifts`/`base_vols`/`base_corr`). No new tensor allocations; all per-env state buffers (`prices`, `regimes`, `cholesky`, shock state) are preserved.
+- `VectorizedMarketEnv.reconfigure(market_config, agent_configs, seed)` validates that `num_agents` and `num_assets` match the cached env (caller routes distinct `num_agents` values to separate cache slots), clears `_manip_agent_indices` / `_manip_state` / EMA weight caches, re-runs `_setup_agent_params()`, calls `price_process.reconfigure(...)`, then `reset()` to zero episode state in-place.
+- `atsm/training/outer_loop.py:_get_or_build_gpu_env` maintains an `OrderedDict` keyed on `num_agents` with `_GPU_ENV_CACHE_CAPACITY=5` LRU eviction. First iteration with a given `num_agents` builds a new env; subsequent iterations reconfigure in place. After warm-up this eliminates essentially all env-construction cost.
+- Cache capacity bounds worst-case GPU memory overhead at roughly 5 × 1.5 GB = 7.5 GB (max 49 agents × 1024 envs × 5 assets × 2 sides × 400 levels × 4 bytes), well inside the 46 GB L40S budget after the 8 GB student rollout buffer.
+
+**2. Batched end-of-episode sync (`atsm/training/outer_loop.py:_run_student_episode_gpu`):**
+- Replaced six sequential `.item()` calls with one `torch.stack([...]).cpu().tolist()` transfer (sharpe / sortino / max_dd / vol / win_rate / return). 5× fewer GPU→CPU sync points per iteration.
+
+**3. GPU utilisation watchdog (`scripts/hpc/train_full.sbatch`):**
+- Added a background loop that samples `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total` every 30 s and writes `logs/util_${SLURM_JOB_ID}.log` in CSV. Lets us detect NYU policy violations in the tail of the log and correlate idle windows with training events, rather than waiting for SLURM to kill the job without feedback.
+- Watchdog is backgrounded and `trap`-cleaned so training exit (any status) stops the sampler cleanly.
+
+### Expected impact
+- Env construction cost amortised: after the first ~5 distinct `num_agents` values are seen, all subsequent iterations pay only a `.copy_()`-level reconfigure cost. This was the single largest idle source in 6165887.
+- End-of-episode sync footprint dropped from 6 syncs/iter → 1 sync/iter.
+- Combined with the existing D17 rule-based zoo path, the outer loop should now spend the vast majority of wall-clock time inside the student rollout's per-step kernels rather than between-iteration setup.
+
+### Not yet fixed (follow-up)
+- Per-step Python-level dispatch inside `VectorizedMarketEnv.step()` still iterates over agents and assets (`_compute_all_agent_actions`, `_submit_agent_orders`, `_get_mid_prices`). This launches many small kernels per step but does not cause between-iteration idle, so it is out of scope for this commit and will be addressed in a dedicated "batched step()" refactor once we see live utilisation numbers from the watchdog.
+
+---
+
 ## 2026-04-12 (later): D17 Rollout + GPU Utilisation Fixes
 
 ### Context

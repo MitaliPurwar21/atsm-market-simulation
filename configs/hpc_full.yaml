@@ -10,7 +10,9 @@
 #   5. 16 minibatches — halves minibatch size vs 8 to fit transformer
 #      activations on 46 GB L40S at gpu_batch_size=512. Same samples per
 #      epoch, same algorithm, just more gradient steps per PPO update.
-#   6. target_kl=0.015 — Dirichlet KL naturally higher, avoid early stopping
+#   6. target_kl=null — early-stop disabled (clip_eps=0.2 already bounds
+#      updates). Skips per-minibatch KL .item() sync → ~0 syncs per PPO
+#      update instead of ~64. Matches CleanRL default.
 #   7. Imitation 300 epochs — strong warm start without expert lock-in
 #   8. Teacher burn_in=100 — engage curriculum after BC warm start
 #   9. 30 eval seeds — NeurIPS-quality statistical power
@@ -130,7 +132,7 @@ ppo:
   update_epochs: 4
   max_grad_norm: 0.5
   rollout_length: 2500          # matches episode_length (1 episode per PPO update)
-  target_kl: 0.015
+  target_kl: null               # see header note 6 — disabled for GPU util
   seq_len: 128                  # BPTT covers discount horizon (2500/128=19 chunks)
 
 training:

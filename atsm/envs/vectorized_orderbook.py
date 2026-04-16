@@ -82,6 +82,15 @@ class VectorizedOrderBook:
             device=self.device, dtype=torch.long,
         )
 
+        # Per-step uniform-offset cache. Seeded to "uniform at GRID_PAD"
+        # for all assets since the constructor fills offsets with that
+        # constant. :meth:`refresh_uniform_cache` invalidates it once
+        # per env step, and :meth:`maybe_recenter` clears it whenever
+        # offsets change.
+        self._uniform_cache: dict[int, tuple[bool, int]] = {
+            a: (True, GRID_PAD) for a in range(num_assets)
+        }
+
     # ------------------------------------------------------------------
     # Reset and seeding
     # ------------------------------------------------------------------
@@ -96,6 +105,11 @@ class VectorizedOrderBook:
         self.agent_resting.zero_()
         self.anchor_prices.copy_(initial_prices)
         self.offsets.fill_(GRID_PAD)
+        # offsets are now uniform at GRID_PAD for every asset; reseed
+        # the cache so hot-path lookups don't hit the slow branch.
+        self._uniform_cache = {
+            a: (True, GRID_PAD) for a in range(self.num_assets)
+        }
 
     def seed_books(
         self,
@@ -184,16 +198,53 @@ class VectorizedOrderBook:
     def _offsets_uniform(self, asset: int) -> tuple[bool, int]:
         """Check if all envs share the same offset for this asset.
 
-        99% of steps have uniform offsets (diverges only after re-centering).
+        99%% of steps have uniform offsets (diverges only after re-centering).
         When uniform, all methods use a single shared slice — no Python loop.
+
+        This method is on the hot path (called once per
+        ``submit_limit_order`` / ``match_market_order`` /
+        ``cancel_agent_orders`` invocation, i.e. tens of times per step).
+        The previous implementation forced two GPU→CPU syncs per call via
+        ``.item()`` and ``.all()`` on fresh tensors. We now cache the
+        per-asset result at the start of every step (see
+        :meth:`refresh_uniform_cache`), so hot-path calls become a dict
+        lookup with no GPU work.
 
         Returns:
             (is_uniform, shared_offset). If not uniform, shared_offset is -1.
         """
-        o0 = self.offsets[0, asset].item()
-        if (self.offsets[:, asset] == o0).all():
-            return True, o0
-        return False, -1
+        cached = self._uniform_cache.get(asset)
+        if cached is not None:
+            return cached
+        o0 = int(self.offsets[0, asset].item())
+        if bool((self.offsets[:, asset] == o0).all().item()):
+            result = (True, o0)
+        else:
+            result = (False, -1)
+        self._uniform_cache[asset] = result
+        return result
+
+    def refresh_uniform_cache(self) -> None:
+        """Recompute per-asset uniform offset cache in a single kernel.
+
+        Invalidates and refills ``self._uniform_cache`` for every asset.
+        Call once at the top of each env step (or after re-centering)
+        so downstream ``_offsets_uniform`` calls become sync-free dict
+        lookups. The single host transfer here replaces
+        ``num_agents * num_assets * ~3`` per-call transfers that used
+        to happen inside ``submit_limit_order`` and friends.
+        """
+        # One batched comparison across all envs + all assets.
+        # Shape: (B, A). Per-asset "all equal" collapses to (A,).
+        first_row = self.offsets[0:1, :]  # (1, A)
+        uniform_per_asset = (self.offsets == first_row).all(dim=0)  # (A,)
+        # Single host sync for a length-A long tensor.
+        shared_offsets = first_row.squeeze(0).cpu().tolist()
+        uniform_list = uniform_per_asset.cpu().tolist()
+        self._uniform_cache = {
+            a: (bool(uniform_list[a]), int(shared_offsets[a]) if uniform_list[a] else -1)
+            for a in range(self.num_assets)
+        }
 
     # ------------------------------------------------------------------
     # Best bid/ask/mid
@@ -459,70 +510,105 @@ class VectorizedOrderBook:
             anchors = self.anchor_prices[:, asset]  # (B,)
             price_rounded = self._round_price(price)
 
-            # Per-env crossing depth
+            # Per-env crossing depth. No ``.item()`` sync: we always
+            # slice the full USABLE_LEVELS window and rely on valid_mask
+            # to zero out unused levels. Worst-case this does ~4x the
+            # elementwise work of the per-env-sized slice, but a single
+            # larger kernel is cheaper than the forced GPU→CPU sync
+            # plus Python dispatch around it.
             if side == BID:
                 max_cross_per_env = torch.round((price_rounded - anchors) / self.tick_size).long()
             else:
                 max_cross_per_env = torch.round((anchors - price_rounded) / self.tick_size).long()
             max_cross_per_env = max_cross_per_env.clamp(0, USABLE_LEVELS)
 
-            # Use maximum crossing depth across all envs for the batch slice
-            max_cross = max_cross_per_env.max().item()
-
             filled_qty = torch.zeros(self.batch_size, device=self.device)
             vwap_out = torch.zeros(self.batch_size, device=self.device)
             fee_out = torch.zeros(self.batch_size, device=self.device)
             remaining_qty = qty.clone()
 
-            if max_cross > 0:
-                opp_slice = self.levels[:, asset, opp_side, o:o + max_cross]  # (B, max_cross)
+            width = USABLE_LEVELS
+            opp_slice = self.levels[:, asset, opp_side, o:o + width]  # (B, W)
 
-                # Mask levels beyond each env's crossing depth
-                level_idx = torch.arange(max_cross, device=self.device).unsqueeze(0)  # (1, max_cross)
-                valid_mask = level_idx < max_cross_per_env.unsqueeze(1)  # (B, max_cross)
-                masked_opp = opp_slice * valid_mask.float()
+            # Mask levels beyond each env's crossing depth.
+            level_idx = torch.arange(
+                width, device=self.device,
+            ).unsqueeze(0)  # (1, W)
+            valid_mask = level_idx < max_cross_per_env.unsqueeze(1)  # (B, W)
+            valid_mask_f = valid_mask.float()
+            masked_opp = opp_slice * valid_mask_f
 
-                cumqty = torch.cumsum(masked_opp, dim=1)
-                capped = torch.minimum(cumqty, remaining_qty.unsqueeze(1))
-                per_level_fill = torch.diff(
-                    capped, dim=1, prepend=torch.zeros(self.batch_size, 1, device=self.device),
+            cumqty = torch.cumsum(masked_opp, dim=1)
+            capped = torch.minimum(cumqty, remaining_qty.unsqueeze(1))
+            per_level_fill = torch.diff(
+                capped,
+                dim=1,
+                prepend=torch.zeros(
+                    self.batch_size, 1, device=self.device,
+                ),
+            )
+            per_level_fill = per_level_fill * valid_mask_f
+
+            if opp_side == ASK:
+                level_prices = (
+                    anchors.unsqueeze(1)
+                    + (level_idx.float() + 1) * self.tick_size
                 )
-                # Zero fills at levels beyond each env's cross depth
-                per_level_fill = per_level_fill * valid_mask.float()
+            else:
+                level_prices = (
+                    anchors.unsqueeze(1)
+                    - (level_idx.float() + 1) * self.tick_size
+                )
 
-                if opp_side == ASK:
-                    level_prices = anchors.unsqueeze(1) + (level_idx.float() + 1) * self.tick_size
-                else:
-                    level_prices = anchors.unsqueeze(1) - (level_idx.float() + 1) * self.tick_size
+            total_filled = per_level_fill.sum(dim=1)
+            fill_value = (per_level_fill * level_prices).sum(dim=1)
+            has_fill = total_filled > 0
+            vwap_out = torch.where(
+                has_fill,
+                fill_value / total_filled.clamp(min=1e-12),
+                torch.zeros_like(total_filled),
+            )
+            fee_out = vwap_out * total_filled * fee_rate * has_fill.float()
+            filled_qty = total_filled
+            remaining_qty = remaining_qty - total_filled
 
-                total_filled = per_level_fill.sum(dim=1)
-                fill_value = (per_level_fill * level_prices).sum(dim=1)
-                has_fill = total_filled > 0
-                vwap_out = torch.where(has_fill, fill_value / total_filled.clamp(min=1e-12), torch.zeros_like(total_filled))
-                fee_out = vwap_out * total_filled * fee_rate * has_fill.float()
-                filled_qty = total_filled
-                remaining_qty = remaining_qty - total_filled
+            # Pro-rata deduction against the full slice.
+            ratio = per_level_fill / opp_slice.clamp(min=1e-12)
+            self.agent_resting[:, :, asset, opp_side, o:o + width] *= (
+                1 - ratio
+            ).unsqueeze(1)
+            self.levels[:, asset, opp_side, o:o + width] -= per_level_fill
+            self.levels[:, asset, opp_side, o:o + width].clamp_(min=0)
 
-                # Pro-rata deduction
-                ratio = per_level_fill / opp_slice.clamp(min=1e-12)
-                self.agent_resting[:, :, asset, opp_side, o:o + max_cross] *= (1 - ratio).unsqueeze(1)
-                self.levels[:, asset, opp_side, o:o + max_cross] -= per_level_fill
-                self.levels[:, asset, opp_side, o:o + max_cross].clamp_(min=0)
+            # Rest unfilled remainder via a single scatter_add_. No
+            # ``.any()`` guard: rows that should not rest contribute
+            # ``rest_qty = 0`` which makes scatter_add_ a no-op.
+            rest_mask_f = (remaining_qty > 1e-12).float()
+            if side == BID:
+                rest_level = (
+                    torch.round(
+                        (anchors - price_rounded) / self.tick_size,
+                    ).long()
+                    - 1
+                    + o
+                )
+            else:
+                rest_level = (
+                    torch.round(
+                        (price_rounded - anchors) / self.tick_size,
+                    ).long()
+                    - 1
+                    + o
+                )
+            rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)
 
-            # Rest unfilled remainder — scatter_add_ (no Python loop)
-            rest_mask = remaining_qty > 1e-12
-            if rest_mask.any():
-                if side == BID:
-                    rest_level = (torch.round((anchors - price_rounded) / self.tick_size).long() - 1 + o)
-                else:
-                    rest_level = (torch.round((price_rounded - anchors) / self.tick_size).long() - 1 + o)
-                rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)
-
-                rest_qty = remaining_qty * rest_mask.float()
-                idx = rest_level.unsqueeze(1)  # (B, 1)
-                src = rest_qty.unsqueeze(1)     # (B, 1)
-                self.levels[:, asset, side, :].scatter_add_(1, idx, src)
-                self.agent_resting[:, agent_idx, asset, side, :].scatter_add_(1, idx, src)
+            rest_qty = remaining_qty * rest_mask_f
+            idx = rest_level.unsqueeze(1)  # (B, 1)
+            src = rest_qty.unsqueeze(1)    # (B, 1)
+            self.levels[:, asset, side, :].scatter_add_(1, idx, src)
+            self.agent_resting[
+                :, agent_idx, asset, side, :,
+            ].scatter_add_(1, idx, src)
 
             return filled_qty, vwap_out, fee_out
 
@@ -598,39 +684,37 @@ class VectorizedOrderBook:
             else:
                 max_cross_per_env = torch.round((anchors - price_rounded) / self.tick_size).long()
             max_cross_per_env = max_cross_per_env.clamp(0, USABLE_LEVELS)
-            max_cross = max_cross_per_env.max().item()
 
-            filled_qty = torch.zeros(self.batch_size, device=self.device)
-            vwap_out = torch.zeros(self.batch_size, device=self.device)
-            fee_out = torch.zeros(self.batch_size, device=self.device)
+            # Fixed-width slice + valid_mask — mirrors submit_limit_order
+            # fast path. Avoids ``.max().item()`` GPU→CPU sync.
+            width = USABLE_LEVELS
+            opp_slice = self.levels[:, asset, opp_side, o:o + width]  # (B, W)
+            level_idx = torch.arange(width, device=self.device).unsqueeze(0)  # (1, W)
+            valid_mask = level_idx < max_cross_per_env.unsqueeze(1)  # (B, W)
+            valid_mask_f = valid_mask.float()
+            masked_opp = opp_slice * valid_mask_f
+            cumqty = torch.cumsum(masked_opp, dim=1)
+            capped = torch.minimum(cumqty, qty.unsqueeze(1))
+            per_level_fill = torch.diff(
+                capped, dim=1, prepend=torch.zeros(self.batch_size, 1, device=self.device),
+            ) * valid_mask_f
 
-            if max_cross > 0:
-                opp_slice = self.levels[:, asset, opp_side, o:o + max_cross]
-                level_idx = torch.arange(max_cross, device=self.device).unsqueeze(0)
-                valid_mask = level_idx < max_cross_per_env.unsqueeze(1)
-                masked_opp = opp_slice * valid_mask.float()
-                cumqty = torch.cumsum(masked_opp, dim=1)
-                capped = torch.minimum(cumqty, qty.unsqueeze(1))
-                per_level_fill = torch.diff(
-                    capped, dim=1, prepend=torch.zeros(self.batch_size, 1, device=self.device),
-                ) * valid_mask.float()
+            if opp_side == ASK:
+                level_prices = anchors.unsqueeze(1) + (level_idx.float() + 1) * self.tick_size
+            else:
+                level_prices = anchors.unsqueeze(1) - (level_idx.float() + 1) * self.tick_size
 
-                if opp_side == ASK:
-                    level_prices = anchors.unsqueeze(1) + (level_idx.float() + 1) * self.tick_size
-                else:
-                    level_prices = anchors.unsqueeze(1) - (level_idx.float() + 1) * self.tick_size
+            total_filled = per_level_fill.sum(dim=1)
+            fill_value = (per_level_fill * level_prices).sum(dim=1)
+            has_fill = total_filled > 0
+            vwap_out = torch.where(has_fill, fill_value / total_filled.clamp(min=1e-12), torch.zeros_like(total_filled))
+            fee_out = vwap_out * total_filled * fee_rate * has_fill.float()
+            filled_qty = total_filled
 
-                total_filled = per_level_fill.sum(dim=1)
-                fill_value = (per_level_fill * level_prices).sum(dim=1)
-                has_fill = total_filled > 0
-                vwap_out = torch.where(has_fill, fill_value / total_filled.clamp(min=1e-12), torch.zeros_like(total_filled))
-                fee_out = vwap_out * total_filled * fee_rate * has_fill.float()
-                filled_qty = total_filled
-
-                ratio = per_level_fill / opp_slice.clamp(min=1e-12)
-                self.agent_resting[:, :, asset, opp_side, o:o + max_cross] *= (1 - ratio).unsqueeze(1)
-                self.levels[:, asset, opp_side, o:o + max_cross] -= per_level_fill
-                self.levels[:, asset, opp_side, o:o + max_cross].clamp_(min=0)
+            ratio = per_level_fill / opp_slice.clamp(min=1e-12)
+            self.agent_resting[:, :, asset, opp_side, o:o + width] *= (1 - ratio).unsqueeze(1)
+            self.levels[:, asset, opp_side, o:o + width] -= per_level_fill
+            self.levels[:, asset, opp_side, o:o + width].clamp_(min=0)
 
             # IOC: no resting
             return filled_qty, vwap_out, fee_out
@@ -737,3 +821,6 @@ class VectorizedOrderBook:
                         self.anchor_prices[b, a] = current_prices[b, a]
 
         self.offsets = new_offsets
+        # Offsets just changed — clear the cache so the next
+        # refresh_uniform_cache picks up the new layout.
+        self._uniform_cache = {}

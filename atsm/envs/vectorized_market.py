@@ -190,6 +190,116 @@ class VectorizedMarketEnv:
         # Step counter
         self.step_count = 0
 
+    # ------------------------------------------------------------------
+    # Reconfigure (in-place; keeps all GPU buffers allocated)
+    # ------------------------------------------------------------------
+
+    def reconfigure(
+        self,
+        market_config: MarketConfig,
+        agent_configs: list[AgentConfig],
+        seed: int,
+        trained_zoo_networks: dict[AgentType, Any] | None = None,
+    ) -> None:
+        """Reconfigure for a new teacher iteration without reallocating.
+
+        Preserves every GPU tensor (order book, inventories, price/volume/
+        return histories, portfolio state, DSR buffers). Updates market
+        config, agent params, price process, re-seeds the generator, and
+        calls :meth:`reset`.
+
+        ``num_agents`` and ``num_assets`` must be identical to those at
+        construction time; callers should cache one env per distinct
+        ``num_agents`` value and route iterations accordingly.
+
+        Args:
+            market_config: New MarketConfig for this iteration.
+            agent_configs: New AgentConfig list for this iteration.
+            seed: New random seed (applied to env and price process).
+            trained_zoo_networks: Optional dict of RL zoo networks per
+                type. If None, the previously installed dict is kept.
+                Pass an explicit empty dict to clear.
+
+        Raises:
+            ValueError: If num_assets or num_agents differ from cached env.
+        """
+        new_num_assets = market_config.num_assets
+        new_total_zoo = sum(cfg.count for cfg in agent_configs)
+        new_num_agents = new_total_zoo + 1
+
+        if new_num_assets != self.num_assets:
+            raise ValueError(
+                f"reconfigure: num_assets mismatch {new_num_assets} "
+                f"vs cached {self.num_assets}"
+            )
+        if new_num_agents != self._num_agents:
+            raise ValueError(
+                f"reconfigure: num_agents mismatch {new_num_agents} "
+                f"vs cached {self._num_agents}"
+            )
+
+        # Update config-level parameters (all scalars / Python lists).
+        self.config = market_config
+        self.agent_configs = agent_configs
+        self.tick_size = market_config.tick_size
+        self.fee_rate = market_config.fee_rate
+        self.episode_length = market_config.episode_length
+        self.seed = seed
+        self._gen.manual_seed(seed)
+
+        # Trained zoo networks can legitimately change across teacher
+        # iterations (e.g. curriculum activates a new RL type). Update
+        # only when the caller passes a new dict so reconfigure(...)
+        # without the arg keeps existing state.
+        if trained_zoo_networks is not None:
+            self.trained_zoo_networks = trained_zoo_networks
+
+        # Reset appended containers *before* re-running _setup_agent_params
+        # so ManipulatorState and EMA weight caches are rebuilt against the
+        # new layout (not appended onto the previous one).
+        self._agent_layout = []
+        self._total_zoo_agents = 0
+        for cfg in agent_configs:
+            self._agent_layout.append((cfg.agent_type, cfg.count))
+            self._total_zoo_agents += cfg.count
+        # num_agents invariant guarantees the same _student_idx value,
+        # but set explicitly so a future loosening of the invariant
+        # cannot leave _student_idx stale.
+        self._student_idx = self._total_zoo_agents
+        self._manip_agent_indices = []
+        self._manip_state = None
+        self._fast_ema_weights = None
+        self._slow_ema_weights = None
+        # Clear institutional state; _init_institutional_state inside
+        # reset() is a no-op when the new config has zero institutional
+        # agents, which would leave the prior-iteration tensors dangling.
+        self._inst_remaining_target = None
+        self._inst_vol_history = None
+        self._setup_agent_params()
+
+        # Reconfigure price process in-place (same GPU buffers).
+        corr_tensor = (
+            torch.tensor(
+                market_config.correlation_matrix,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            if market_config.correlation_matrix is not None
+            else None
+        )
+        self.price_process.reconfigure(
+            drifts=market_config.drifts,
+            volatilities=market_config.volatilities,
+            correlation_matrix=corr_tensor,
+            shocks=(
+                market_config.shocks if hasattr(market_config, "shocks") else None
+            ),
+            seed=seed + 1,
+        )
+
+        # Reset all episode-level state (in-place zero_/fill_).
+        self.reset()
+
     def _setup_agent_params(self) -> None:
         """Extract agent parameters from configs and precompute constants."""
         agent_idx = 0
@@ -331,8 +441,13 @@ class VectorizedMarketEnv:
         self.price_process.step()
         prices = self.price_process.prices  # (B, A)
 
-        # Re-center order book if needed
+        # Re-center order book if needed.
         self.order_book.maybe_recenter(prices)
+
+        # Rebuild the per-step uniform-offset cache in one batched
+        # transfer so downstream submit/cancel/match calls skip their
+        # per-invocation GPU→CPU sync.
+        self.order_book.refresh_uniform_cache()
 
         # --- 2. Cancel student's previous resting orders ---
         self.order_book.cancel_agent_orders(self._student_idx)
@@ -439,9 +554,10 @@ class VectorizedMarketEnv:
                         cfg.agent_type, cfg, mid, inv, price_hist, asset,
                     )
 
-                action["asset"] = torch.full(
-                    (self.batch_size,), asset, device=self.device, dtype=torch.long,
-                )
+                # Store asset as a Python int to avoid a .item() round-trip
+                # in _submit_agent_orders (previously a forced GPU→CPU sync
+                # per agent per step).
+                action["asset_int"] = asset
                 actions[agent_idx] = action
                 agent_idx += 1
 
@@ -615,87 +731,102 @@ class VectorizedMarketEnv:
     def _submit_agent_orders(
         self,
         agent_idx: int,
-        action: dict[str, torch.Tensor],
+        action: dict[str, Any],
         prices: torch.Tensor,
     ) -> None:
-        """Submit an agent's orders to the order book."""
-        asset = int(action["asset"][0])
+        """Submit an agent's orders to the order book.
+
+        Sync-free fast path: no ``.any()`` guards and no ``.item()``
+        round-trips on the action tensors. The order book is always
+        invoked with a pre-masked ``qty * mask.float()``, which makes
+        rows with zero quantity a no-op inside the batched kernels.
+        Before these changes each invocation was forcing 2–7 GPU→CPU
+        syncs per agent per step, which dominated idle time on NYU's
+        L40S (~10⁹ syncs per 30K-iter training run).
+        """
+        asset = action["asset_int"]  # Python int, no GPU sync
 
         if action["type"] == "mm_dual":
-            # Market maker: two limit orders (bid + ask)
+            # Market maker: two limit orders (bid + ask). Always dispatch;
+            # inactive envs contribute zero qty and thus touch neither
+            # levels nor agent_resting inside submit_limit_order.
             bid_mask = action.get("bid_mask", action["has_order"])
             ask_mask = action.get("ask_mask", action["has_order"])
 
-            if bid_mask.any():
-                filled, vwap, fee = self.order_book.submit_limit_order(
-                    asset=asset, agent_idx=agent_idx, side=BID,
-                    price=action["bid_price"], qty=action["bid_size"] * bid_mask.float(),
-                    fee_rate=self.fee_rate,
-                )
-                self.inventories[:, agent_idx, asset] += filled
+            filled, _, _ = self.order_book.submit_limit_order(
+                asset=asset,
+                agent_idx=agent_idx,
+                side=BID,
+                price=action["bid_price"],
+                qty=action["bid_size"] * bid_mask.float(),
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] += filled
 
-            if ask_mask.any():
-                filled, vwap, fee = self.order_book.submit_limit_order(
-                    asset=asset, agent_idx=agent_idx, side=ASK,
-                    price=action["ask_price"], qty=action["ask_size"] * ask_mask.float(),
-                    fee_rate=self.fee_rate,
-                )
-                self.inventories[:, agent_idx, asset] -= filled
+            filled, _, _ = self.order_book.submit_limit_order(
+                asset=asset,
+                agent_idx=agent_idx,
+                side=ASK,
+                price=action["ask_price"],
+                qty=action["ask_size"] * ask_mask.float(),
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] -= filled
 
         elif action["type"] == "single":
-            has_order = action["has_order"]
-            if not has_order.any():
-                return
-
+            has_order = action["has_order"].float()
             side = action["side"]
-            is_market = action.get("is_market_order",
-                torch.zeros(self.batch_size, device=self.device, dtype=torch.bool))
+            is_market = action.get(
+                "is_market_order",
+                torch.zeros(
+                    self.batch_size, device=self.device, dtype=torch.bool,
+                ),
+            )
+            is_market_f = is_market.float()
+            bid_env = (side == BID).float()
+            ask_env = (side == ASK).float()
 
-            # Market orders — batched buy/sell split (no per-env loop)
-            if is_market.any():
-                mkt_qty = action["size"] * is_market.float() * has_order.float()
-                buy_mkt = is_market & has_order & (side == BID)
-                sell_mkt = is_market & has_order & (side == ASK)
+            # Market orders — one call per side, always dispatched. Envs
+            # that are not BUY-market contribute zero qty via the mask.
+            mkt_qty = action["size"] * is_market_f * has_order
+            filled_buy, _, _ = self.order_book.match_market_order(
+                asset=asset,
+                side=BID,
+                qty=mkt_qty * bid_env,
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] += filled_buy
 
-                if buy_mkt.any():
-                    filled, _, _ = self.order_book.match_market_order(
-                        asset=asset, side=BID,
-                        qty=mkt_qty * buy_mkt.float(), fee_rate=self.fee_rate,
-                    )
-                    self.inventories[:, agent_idx, asset] += filled
+            filled_sell, _, _ = self.order_book.match_market_order(
+                asset=asset,
+                side=ASK,
+                qty=mkt_qty * ask_env,
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] -= filled_sell
 
-                if sell_mkt.any():
-                    filled, _, _ = self.order_book.match_market_order(
-                        asset=asset, side=ASK,
-                        qty=mkt_qty * sell_mkt.float(), fee_rate=self.fee_rate,
-                    )
-                    self.inventories[:, agent_idx, asset] -= filled
+            # Limit orders — same treatment. limit_qty zeroes out every
+            # env that is either no-order or sent a market order above.
+            limit_qty = action["size"] * has_order * (1.0 - is_market_f)
+            filled_buy, _, _ = self.order_book.submit_limit_order(
+                asset=asset,
+                agent_idx=agent_idx,
+                side=BID,
+                price=action["price"],
+                qty=limit_qty * bid_env,
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] += filled_buy
 
-            # Limit orders — handle BUY and SELL envs separately since
-            # different envs may have different sides (e.g. momentum: some
-            # envs have buy signal, others have sell signal)
-            limit_mask = has_order & ~is_market
-            if limit_mask.any():
-                buy_envs = limit_mask & (side == BID)
-                sell_envs = limit_mask & (side == ASK)
-
-                if buy_envs.any():
-                    filled, _, _ = self.order_book.submit_limit_order(
-                        asset=asset, agent_idx=agent_idx, side=BID,
-                        price=action["price"],
-                        qty=action["size"] * buy_envs.float(),
-                        fee_rate=self.fee_rate,
-                    )
-                    self.inventories[:, agent_idx, asset] += filled
-
-                if sell_envs.any():
-                    filled, _, _ = self.order_book.submit_limit_order(
-                        asset=asset, agent_idx=agent_idx, side=ASK,
-                        price=action["price"],
-                        qty=action["size"] * sell_envs.float(),
-                        fee_rate=self.fee_rate,
-                    )
-                    self.inventories[:, agent_idx, asset] -= filled
+            filled_sell, _, _ = self.order_book.submit_limit_order(
+                asset=asset,
+                agent_idx=agent_idx,
+                side=ASK,
+                price=action["price"],
+                qty=limit_qty * ask_env,
+                fee_rate=self.fee_rate,
+            )
+            self.inventories[:, agent_idx, asset] -= filled_sell
 
     # ------------------------------------------------------------------
     # Student action
@@ -709,6 +840,12 @@ class VectorizedMarketEnv:
         """Convert student portfolio weights to orders and execute.
 
         Replicates market_env.py _execute_student_action() exactly.
+
+        Sync-free: the prior implementation called ``trade_mask.any()``,
+        ``buy_mask.any()``, and ``sell_mask.any()`` per asset per step
+        (3 syncs × 5 assets × 2500 steps × 30K iters ≈ 10⁹ syncs on
+        NYU Torch). This version always dispatches and lets zero-qty
+        rows no-op inside the order book kernels.
         """
         mid_prices = self._get_mid_prices(prices)
         portfolio_value = self.cash + (self.positions * mid_prices).sum(dim=-1)
@@ -719,39 +856,41 @@ class VectorizedMarketEnv:
             current_value = self.positions[:, i] * mid_prices[:, i]
             delta = target_value - current_value
 
-            trade_mask = torch.abs(delta) >= min_trade_value
-            trade_mask = trade_mask & (mid_prices[:, i] > 0)
-
-            if not trade_mask.any():
-                continue
+            # Masks stay on-GPU; no .any() branch guards here.
+            mid_positive = mid_prices[:, i] > 0
+            trade_mask = (torch.abs(delta) >= min_trade_value) & mid_positive
+            trade_mask_f = trade_mask.float()
 
             quantity = torch.abs(delta) / mid_prices[:, i].clamp(min=1e-12)
-            buy_mask = trade_mask & (delta > 0)
-            sell_mask = trade_mask & (delta < 0)
+            buy_mask_f = (trade_mask & (delta > 0)).float()
+            sell_mask_f = (trade_mask & (delta < 0)).float()
 
-            # BUY orders
-            if buy_mask.any():
-                buy_price = mid_prices[:, i] + self.tick_size
-                filled, vwap, fee = self.order_book.submit_limit_order(
-                    asset=i, agent_idx=self._student_idx, side=BID,
-                    price=buy_price, qty=quantity * buy_mask.float(),
-                    fee_rate=self.fee_rate,
-                )
-                self.positions[:, i] += filled
-                self.cash -= vwap * filled + fee
+            # BUY — always dispatched. Non-buying envs contribute 0 qty.
+            buy_price = mid_prices[:, i] + self.tick_size
+            filled_buy, vwap_buy, fee_buy = self.order_book.submit_limit_order(
+                asset=i,
+                agent_idx=self._student_idx,
+                side=BID,
+                price=buy_price,
+                qty=quantity * buy_mask_f,
+                fee_rate=self.fee_rate,
+            )
+            self.positions[:, i] += filled_buy
+            self.cash -= vwap_buy * filled_buy + fee_buy
 
-            # SELL orders
-            if sell_mask.any():
-                sell_price = mid_prices[:, i] - self.tick_size
-                # Clamp sell quantity to owned shares (no short selling)
-                sell_qty = torch.min(quantity, self.positions[:, i].clamp(min=0))
-                filled, vwap, fee = self.order_book.submit_limit_order(
-                    asset=i, agent_idx=self._student_idx, side=ASK,
-                    price=sell_price, qty=sell_qty * sell_mask.float(),
-                    fee_rate=self.fee_rate,
-                )
-                self.positions[:, i] -= filled
-                self.cash += vwap * filled - fee
+            # SELL — always dispatched. Clamp to owned shares (no shorting).
+            sell_price = mid_prices[:, i] - self.tick_size
+            sell_qty = torch.min(quantity, self.positions[:, i].clamp(min=0))
+            filled_sell, vwap_sell, fee_sell = self.order_book.submit_limit_order(
+                asset=i,
+                agent_idx=self._student_idx,
+                side=ASK,
+                price=sell_price,
+                qty=sell_qty * sell_mask_f,
+                fee_rate=self.fee_rate,
+            )
+            self.positions[:, i] -= filled_sell
+            self.cash += vwap_sell * filled_sell - fee_sell
 
     # ------------------------------------------------------------------
     # Reward

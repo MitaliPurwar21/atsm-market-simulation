@@ -147,7 +147,7 @@ class TestConfigLoader:
         assert config.training.total_student_steps == 75_000_000
         assert config.training.outer_iterations == 30_000
         assert config.student.hidden_dim == 256
-        assert config.ppo.num_minibatches == 8
+        assert config.ppo.num_minibatches == 16
         assert config.ppo.update_epochs == 4
         assert config.ppo.rollout_length == 2500
         assert len(config.evaluation.seeds) == 30
@@ -193,11 +193,16 @@ class TestConfigLoader:
         assert random_teacher.teacher.type == TeacherType.RANDOM
 
     def test_ppo_target_kl_nullable(self) -> None:
-        """PPO target_kl can be set to a value."""
+        """PPO target_kl is nullable; hpc_full disables early-stop for GPU util."""
         from atsm.configs.loader import load_config
 
+        # hpc_full: target_kl disabled (2026-04-16 — see configs/hpc_full.yaml note 6)
         config = load_config("configs/hpc_full.yaml")
-        assert config.ppo.target_kl == 0.015
+        assert config.ppo.target_kl is None
+
+        # A config with target_kl set still loads as a float
+        default = load_config("configs/default.yaml")
+        assert default.ppo.target_kl == 0.015
 
 
 # ===========================================================================

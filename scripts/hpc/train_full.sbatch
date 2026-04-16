@@ -52,6 +52,28 @@ echo "Config: configs/hpc_full.yaml"
 echo "Time: $(date)"
 echo "=================================================="
 
+# Background GPU utilization watchdog. Samples utilization.gpu and
+# memory.used every 30s and appends to logs/util_${SLURM_JOB_ID}.log. Used
+# as post-hoc evidence for NYU's <50% utilization policy and as a live
+# debugging aid — if the tail of util_${SLURM_JOB_ID}.log shows prolonged
+# <50% values the training loop is idle and the run should be killed.
+UTIL_LOG="logs/util_${SLURM_JOB_ID}.log"
+echo "timestamp,gpu_util_pct,mem_used_mib,mem_total_mib" > "$UTIL_LOG"
+(
+    while true; do
+        STATS=$(nvidia-smi \
+            --query-gpu=utilization.gpu,memory.used,memory.total \
+            --format=csv,noheader,nounits 2>/dev/null \
+            | head -1 | tr -d ' ')
+        if [ -n "$STATS" ]; then
+            echo "$(date +%s),${STATS}" >> "$UTIL_LOG"
+        fi
+        sleep 30
+    done
+) &
+WATCHDOG_PID=$!
+trap "kill $WATCHDOG_PID 2>/dev/null" EXIT
+
 # Check for existing checkpoint to resume from
 CKPT_DIR="checkpoints/atsm-hpc-full"
 if [ -f "${CKPT_DIR}/final.pt" ]; then

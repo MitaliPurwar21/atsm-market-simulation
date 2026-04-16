@@ -18,6 +18,7 @@ Source: PLAN Part 8, lines 716-729; Part 6, lines 635-641
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,99 @@ from atsm.envs.vectorized_market import VectorizedMarketEnv
 from atsm.training.ppo import PPOAgent, RolloutBuffer
 
 logger = logging.getLogger(__name__)
+
+# Max number of distinct VectorizedMarketEnv instances held in the per-
+# outer-loop LRU cache. Each entry costs roughly
+#     batch_size * num_agents * num_assets * 2 * 400 * 4 bytes
+# for the order book plus per-agent inventories and shared histories,
+# i.e. ~300 MB (num_agents=16) to ~1 GB (num_agents=49) at batch_size=
+# 1024. The teacher's discrete action space (see
+# ``TEACHER_DISCRETE_DIMS`` and enforcement in ``config_validator``)
+# produces a fairly wide range of ``num_agents`` values; profiling on a
+# short run showed ~10 unique values after ~200 iterations.
+#
+# Cap=5 trades a ~50% miss rate (rebuild ~200-500ms) for a ~11 GB peak
+# memory reduction vs cap=16. Prior runs killed at ~2.5 hr with allocator
+# fragmentation stalls when cache filled with 10+ distinct ``num_agents``
+# entries; shrinking the cache eliminates that OOM-like stall without
+# touching training correctness (envs reconfigure on hit, rebuild on miss).
+_GPU_ENV_CACHE_CAPACITY: int = 5
+
+
+def _get_or_build_gpu_env(
+    cache: "OrderedDict[int, VectorizedMarketEnv]",
+    batch_size: int,
+    market_config: MarketConfig,
+    agent_configs: list[Any],
+    trained_zoo_networks: dict | None,
+    device: torch.device,
+    seed: int,
+) -> VectorizedMarketEnv:
+    """Return a VectorizedMarketEnv for ``market_config`` via LRU cache.
+
+    The key is ``num_agents = sum(count) + 1`` (student). An env with a
+    matching ``num_agents`` is reconfigured in-place; otherwise a new env
+    is constructed and inserted, evicting the least-recently-used entry
+    when the cache exceeds :data:`_GPU_ENV_CACHE_CAPACITY`.
+
+    Rebuilding VectorizedMarketEnv every outer iteration was a major
+    source of GPU idle time (job 6165887 and predecessors were killed by
+    NYU's <50%% utilization policy). The cache eliminates that rebuild
+    cost after the first few distinct ``num_agents`` values are seen.
+
+    Args:
+        cache: Mutable LRU cache owned by the outer loop.
+        batch_size: Parallel environments per iteration (fixed at init).
+        market_config: Teacher-selected MarketConfig for this iteration.
+        agent_configs: Teacher-selected AgentConfig list.
+        trained_zoo_networks: Optional dict of RL zoo networks per type.
+        device: Torch device (CUDA expected).
+        seed: Per-iteration random seed.
+
+    Returns:
+        VectorizedMarketEnv ready for :meth:`reset` / :meth:`step`.
+    """
+    num_agents = sum(cfg.count for cfg in agent_configs) + 1
+    env = cache.get(num_agents)
+    if env is None:
+        env = VectorizedMarketEnv(
+            batch_size=batch_size,
+            market_config=market_config,
+            agent_configs=agent_configs,
+            trained_zoo_networks=trained_zoo_networks,
+            device=device,
+            seed=seed,
+        )
+        cache[num_agents] = env
+        if len(cache) > _GPU_ENV_CACHE_CAPACITY:
+            evicted_key, _ = cache.popitem(last=False)
+            # Intentionally do NOT call ``torch.cuda.empty_cache()`` here.
+            # PyTorch's caching allocator reclaims the freed blocks and
+            # hands them to the next ``VectorizedMarketEnv`` construction
+            # with no cudaMalloc cost; calling empty_cache would defeat
+            # the allocator and reintroduce the allocation latency we
+            # are trying to avoid.
+            logger.info(
+                "gpu_env_cache evicted num_agents=%d (cache_size=%d)",
+                evicted_key,
+                len(cache),
+            )
+        logger.info(
+            "gpu_env_cache miss num_agents=%d (cache_size=%d)",
+            num_agents,
+            len(cache),
+        )
+    else:
+        # Move to MRU and reconfigure in-place with the latest dict of
+        # trained zoo networks (curriculum may have activated new types).
+        cache.move_to_end(num_agents)
+        env.reconfigure(
+            market_config=market_config,
+            agent_configs=agent_configs,
+            seed=seed,
+            trained_zoo_networks=trained_zoo_networks,
+        )
+    return env
 
 
 def train_outer_loop(
@@ -174,6 +268,10 @@ def train_outer_loop(
 
     easy_config, easy_agents = get_easy_config()
 
+    # LRU cache for GPU envs keyed on num_agents. Empty until first iter.
+    # Only used when use_gpu_env is True; CPU path allocates per-iter as before.
+    gpu_env_cache: "OrderedDict[int, VectorizedMarketEnv]" = OrderedDict()
+
     for iteration in range(outer_iterations):
         training_progress = iteration / max(outer_iterations, 1)
 
@@ -282,7 +380,8 @@ def train_outer_loop(
 
         # --- Step 3: Run student episode ---
         if use_gpu_env and device is not None and device.type == "cuda":
-            gpu_env = VectorizedMarketEnv(
+            gpu_env = _get_or_build_gpu_env(
+                cache=gpu_env_cache,
                 batch_size=gpu_batch_size,
                 market_config=market_config,
                 agent_configs=agent_configs,
@@ -923,13 +1022,25 @@ def _run_student_episode_gpu(
         per_env_vol = std_r
         per_env_win_rate = (step_returns_tensor > 0).float().mean(dim=0)
 
-        # Mean across all envs
-        mean_sharpe = float(per_env_sharpe.mean().item())
-        mean_sortino = float(per_env_sortino.clamp(-100, 100).mean().item())
-        mean_max_dd = float(per_env_max_dd.mean().item())
-        mean_vol = float(per_env_vol.mean().item())
-        mean_win_rate = float(per_env_win_rate.mean().item())
-        mean_return = float(episode_returns.mean().item())
+        # Single GPU→CPU sync: stack all per-env means then transfer once.
+        # Prior version called .item() six separate times which forced six
+        # independent GPU syncs per outer iteration.
+        metrics_tensor = torch.stack([
+            per_env_sharpe.mean(),
+            per_env_sortino.clamp(-100, 100).mean(),
+            per_env_max_dd.mean(),
+            per_env_vol.mean(),
+            per_env_win_rate.mean(),
+            episode_returns.mean(),
+        ])
+        (
+            mean_sharpe,
+            mean_sortino,
+            mean_max_dd,
+            mean_vol,
+            mean_win_rate,
+            mean_return,
+        ) = metrics_tensor.cpu().tolist()
     else:
         mean_sharpe = 0.0
         mean_sortino = 0.0

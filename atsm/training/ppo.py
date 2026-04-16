@@ -334,12 +334,15 @@ class PPOAgent:
         # Advantages are normalized per-minibatch below (not per-rollout)
         # This matches SB3/CleanRL behavior for better training stability.
 
-        # Track metrics across all epochs
-        total_policy_loss = 0.0
-        total_value_loss = 0.0
-        total_entropy = 0.0
-        total_approx_kl = 0.0
-        total_clip_frac = 0.0
+        # Metrics accumulated as 0-d GPU tensors — one sync at end of update
+        # instead of ~4 syncs per minibatch. Cuts per-update CUDA stalls from
+        # ~256 to ~1 (or ~epochs*minibatches when target_kl early-stop active).
+        device = self.device
+        acc_policy_loss = torch.zeros((), device=device)
+        acc_value_loss = torch.zeros((), device=device)
+        acc_entropy = torch.zeros((), device=device)
+        acc_approx_kl = torch.zeros((), device=device)
+        acc_clip_frac = torch.zeros((), device=device)
         num_updates = 0
 
         self.network.train()
@@ -416,12 +419,16 @@ class PPOAgent:
                     ratio = torch.exp(log_ratio)
 
                     with torch.no_grad():
-                        approx_kl = ((ratio - 1) - log_ratio).mean().item()
-                        clip_frac = ((torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item())
+                        approx_kl_t = ((ratio - 1) - log_ratio).mean()
+                        clip_frac_t = (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean()
 
-                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
-                        kl_exceeded = True
-                        break
+                    # Sync KL scalar only when target_kl is active (early-stop
+                    # check needs CPU int). Otherwise, approx_kl stays on GPU
+                    # and is accumulated sync-free.
+                    if cfg.target_kl is not None:
+                        if approx_kl_t.item() > cfg.target_kl:
+                            kl_exceeded = True
+                            break
 
                     surr1 = ratio * b_advantages
                     surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * b_advantages
@@ -436,11 +443,11 @@ class PPOAgent:
                     nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
                     self.optimizer.step()
 
-                    total_policy_loss += policy_loss.item()
-                    total_value_loss += value_loss.item()
-                    total_entropy += entropy_loss.item()
-                    total_approx_kl += approx_kl
-                    total_clip_frac += clip_frac
+                    acc_policy_loss += policy_loss.detach()
+                    acc_value_loss += value_loss.detach()
+                    acc_entropy += entropy_loss.detach()
+                    acc_approx_kl += approx_kl_t
+                    acc_clip_frac += clip_frac_t
                     num_updates += 1
         else:
             # --- Standard shuffled minibatch path (non-LSTM) ---
@@ -473,15 +480,16 @@ class PPOAgent:
 
                     # Approximate KL divergence for monitoring + early stopping
                     with torch.no_grad():
-                        approx_kl = ((ratio - 1) - log_ratio).mean().item()
-                        clip_frac = (
-                            (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean().item()
+                        approx_kl_t = ((ratio - 1) - log_ratio).mean()
+                        clip_frac_t = (
+                            (torch.abs(ratio - 1.0) > cfg.clip_eps).float().mean()
                         )
 
-                    # KL early stopping: if policy changed too much, stop updates
-                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
-                        kl_exceeded = True
-                        break
+                    # KL early stopping — sync only when target_kl set
+                    if cfg.target_kl is not None:
+                        if approx_kl_t.item() > cfg.target_kl:
+                            kl_exceeded = True
+                            break
 
                     # Clipped surrogate loss
                     surr1 = ratio * b_advantages
@@ -512,20 +520,30 @@ class PPOAgent:
                     nn.utils.clip_grad_norm_(self.network.parameters(), cfg.max_grad_norm)
                     self.optimizer.step()
 
-                    total_policy_loss += policy_loss.item()
-                    total_value_loss += value_loss.item()
-                    total_entropy += entropy_loss.item()
-                    total_approx_kl += approx_kl
-                    total_clip_frac += clip_frac
+                    acc_policy_loss += policy_loss.detach()
+                    acc_value_loss += value_loss.detach()
+                    acc_entropy += entropy_loss.detach()
+                    acc_approx_kl += approx_kl_t
+                    acc_clip_frac += clip_frac_t
                     num_updates += 1
 
         num_updates = max(num_updates, 1)
+        # Single GPU→CPU sync for all 5 metrics at end of update
+        inv = 1.0 / num_updates
+        metrics_gpu = torch.stack([
+            acc_policy_loss * inv,
+            acc_value_loss * inv,
+            acc_entropy * inv,
+            acc_approx_kl * inv,
+            acc_clip_frac * inv,
+        ])
+        pl, vl, ent, kl, cf = metrics_gpu.cpu().tolist()
         return {
-            "policy_loss": total_policy_loss / num_updates,
-            "value_loss": total_value_loss / num_updates,
-            "entropy": total_entropy / num_updates,
-            "approx_kl": total_approx_kl / num_updates,
-            "clip_fraction": total_clip_frac / num_updates,
+            "policy_loss": pl,
+            "value_loss": vl,
+            "entropy": ent,
+            "approx_kl": kl,
+            "clip_fraction": cf,
         }
 
     def update_from_gpu(
@@ -555,11 +573,13 @@ class PPOAgent:
         cfg = self.config
         n = obs.shape[0]
 
-        total_policy_loss = 0.0
-        total_value_loss = 0.0
-        total_entropy = 0.0
-        total_approx_kl = 0.0
-        total_clip_frac = 0.0
+        # GPU-resident metric accumulators (see update() for rationale)
+        device = obs.device
+        acc_policy_loss = torch.zeros((), device=device)
+        acc_value_loss = torch.zeros((), device=device)
+        acc_entropy = torch.zeros((), device=device)
+        acc_approx_kl = torch.zeros((), device=device)
+        acc_clip_frac = torch.zeros((), device=device)
         num_updates = 0
         kl_exceeded = False
 
@@ -614,14 +634,16 @@ class PPOAgent:
                         # in no_grad and these are scalar reductions.
                         log_ratio_f32 = log_ratio.float()
                         ratio_f32 = ratio.float()
-                        approx_kl = ((ratio_f32 - 1) - log_ratio_f32).mean().item()
-                        clip_frac = (
-                            (torch.abs(ratio_f32 - 1.0) > cfg.clip_eps).float().mean().item()
+                        approx_kl_t = ((ratio_f32 - 1) - log_ratio_f32).mean()
+                        clip_frac_t = (
+                            (torch.abs(ratio_f32 - 1.0) > cfg.clip_eps).float().mean()
                         )
 
-                    if cfg.target_kl is not None and approx_kl > cfg.target_kl:
-                        kl_exceeded = True
-                        break
+                    # KL early-stop — sync only when target_kl set
+                    if cfg.target_kl is not None:
+                        if approx_kl_t.item() > cfg.target_kl:
+                            kl_exceeded = True
+                            break
 
                     surr1 = ratio * b_adv
                     surr2 = (
@@ -647,20 +669,29 @@ class PPOAgent:
                 )
                 self.optimizer.step()
 
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
-                total_entropy += entropy_loss.item()
-                total_approx_kl += approx_kl
-                total_clip_frac += clip_frac
+                acc_policy_loss += policy_loss.detach()
+                acc_value_loss += value_loss.detach()
+                acc_entropy += entropy_loss.detach()
+                acc_approx_kl += approx_kl_t
+                acc_clip_frac += clip_frac_t
                 num_updates += 1
 
         num_updates = max(num_updates, 1)
+        inv = 1.0 / num_updates
+        metrics_gpu = torch.stack([
+            acc_policy_loss * inv,
+            acc_value_loss * inv,
+            acc_entropy * inv,
+            acc_approx_kl * inv,
+            acc_clip_frac * inv,
+        ])
+        pl, vl, ent, kl, cf = metrics_gpu.cpu().tolist()
         return {
-            "policy_loss": total_policy_loss / num_updates,
-            "value_loss": total_value_loss / num_updates,
-            "entropy": total_entropy / num_updates,
-            "approx_kl": total_approx_kl / num_updates,
-            "clip_fraction": total_clip_frac / num_updates,
+            "policy_loss": pl,
+            "value_loss": vl,
+            "entropy": ent,
+            "approx_kl": kl,
+            "clip_fraction": cf,
         }
 
 
