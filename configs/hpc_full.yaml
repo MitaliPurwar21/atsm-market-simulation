@@ -73,7 +73,7 @@ teacher:
   type: "ppo"
 
   # --- Curriculum warmup ---
-  warmup_sharpe_threshold: 0.2
+  warmup_sharpe_threshold: 0.0
 
   # --- ZPD reward weights ---
   improvement_weight: 0.5

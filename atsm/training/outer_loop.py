@@ -820,7 +820,7 @@ def _build_teacher_observation(
     if config_history and len(config_history) >= 2:
         # Use last 10 configs (not 20) and embed with trained MLP
         recent_configs = config_history[-10:]
-        config_tensor = torch.tensor(recent_configs, dtype=torch.float32, device=device)
+        config_tensor = torch.tensor(np.array(recent_configs), dtype=torch.float32, device=device)
         with torch.no_grad():
             embedding = curriculum_embedder(config_tensor).cpu().numpy()
         obs.curriculum_embedding[:] = embedding

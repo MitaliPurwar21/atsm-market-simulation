@@ -153,7 +153,7 @@ else
     echo "Starting fresh training (no checkpoints found)"
 fi
 
-python scripts/train.py \
+PYTHONUNBUFFERED=1 python scripts/train.py \
     --config configs/hpc_full.yaml \
     --device cuda \
     --checkpoint-dir checkpoints \
