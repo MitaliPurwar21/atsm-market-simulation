@@ -107,9 +107,11 @@ fi
 # threshold (job 6165887 was killed at iter 10 for low util when zoo
 # agents were RL and rollout was dominated by per-agent micro-kernels).
 #
-# GPU-batch-size bumped 512 -> 1024: bf16 autocast in PPO update_from_gpu
-# halves activation memory so the L40S can now run 2x as many parallel
-# envs without re-OOMing in the transformer FFN path.
+# GPU-batch-size 512. Earlier bump to 1024 OOM'd in transformer FFN
+# dropout at PPO update time (job 6408677, 2026-04-16): flattened rollout
+# (2500*1024, 769) + bf16 activations across 4 transformer layers +
+# dropout mask clones exceeded the 44.4 GB L40S allocatable VRAM. 512
+# halves both rollout buffer and per-minibatch activation footprint.
 RESUME_ARG=""
 LATEST_CKPT=$(ls -t ${CKPT_DIR}/checkpoint_*.pt 2>/dev/null | head -1)
 if [ -n "$LATEST_CKPT" ]; then
@@ -125,7 +127,7 @@ python scripts/train.py \
     --checkpoint-dir checkpoints \
     --zoo-checkpoints "$ZOO_DIR" \
     --gpu-env \
-    --gpu-batch-size 1024 \
+    --gpu-batch-size 512 \
     --log-level INFO \
     $RESUME_ARG
 

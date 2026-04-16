@@ -43,7 +43,12 @@ student:
   num_heads: 8                  # 256/8 = 32-dim per head
   dim_ff: 1024                  # 4x d_model (Vaswani et al. 2017)
   lstm_hidden: 256              # match d_model
-  dropout: 0.05                 # low — RL has implicit regularization
+  dropout: 0.0                  # disabled — dropout clones mask of same size
+                                # as activation at FFN (transient 2x mem).
+                                # 2026-04-16: OOM'd at that exact site with
+                                # gpu_batch=1024. RL already has implicit
+                                # regularization via stochastic policy and
+                                # PPO clipping — dropout is marginal here.
 
   # --- PPO learning rate ---
   lr: 0.00025

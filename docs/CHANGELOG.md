@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-04-16: gpu_batch 1024→512 + dropout disabled (ishan-gpu)
+
+### Context
+Job 6408677 OOM'd at first PPO update (~36 min in, iteration 1 outer loop). Error: `CUDA out of memory. Tried to allocate 1.83 GiB. GPU 0 has a total capacity of 44.39 GiB of which 76.25 MiB is free`. Stack ended at `F.dropout(input, p, training, inplace)` inside transformer FFN under bf16 autocast. GPU allocatable on L40S is ~44 GB (not 46 — driver reserves some).
+
+### Root cause
+Rollout flattened to `(2500 * 1024, 769)` = 2.56 M rows. With `num_minibatches=16`, each minibatch = 160 k rows through 4 transformer layers (dim_ff=1024). bf16 activations + stored-for-backward copies + dropout mask clones (same size as activation) exceeded budget right at the FFN dropout site.
+
+### Fix
+1. `--gpu-batch-size` 1024 → **512** in `scripts/hpc/train_full.sbatch`. Halves rollout buffer (7.6 → 3.8 GB) and per-minibatch activation footprint.
+2. `student.dropout` 0.05 → **0.0** in `configs/hpc_full.yaml`. Removes the transient 2× mask tensor at the exact OOM site. RL has implicit regularization via stochastic policy + PPO clip; dropout contribution marginal.
+
+### Expected
+Peak VRAM drops ~50% of PPO-update transient, well within 44 GB budget. Training throughput per iter roughly halved (smaller batch), but survives instead of crashing.
+
+### Files
+- `scripts/hpc/train_full.sbatch` — `--gpu-batch-size 512` + comment refresh
+- `configs/hpc_full.yaml` — `dropout: 0.0`
+
+---
+
 ## 2026-04-16: GPU env LRU cache capacity 16 → 5 (ishan-gpu)
 
 ### Context
