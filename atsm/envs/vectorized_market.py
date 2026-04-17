@@ -132,15 +132,19 @@ class VectorizedMarketEnv:
             seed=seed + 1,
         )
 
-        # Manipulator state machines — one per manipulator instance.
-        # Each instance gets its own (batch_size,) state machine to keep
-        # phase/direction/steps_remaining independent. Earlier design used
-        # a single state with N=batch_size*count, which (a) crashed at
-        # count>1 due to mid (batch_size,) not broadcasting against
-        # internal (N,) tensors, and (b) advanced steps_remaining for ALL
-        # instances on every per-instance step() call.
-        self._manip_states: list[ManipulatorState] = []
+        # Manipulator state machine — single batched state with
+        # N=batch_size*count. step() is called ONCE per env-step via
+        # _precompute_manipulator_actions(); per-instance slices are
+        # read from the cached result in _compute_rule_based_action.
+        # This avoids the two failure modes of the earlier per-instance
+        # list design: (a) count*count kernel launches from per-instance
+        # step calls, (b) state machine advanced count times per env-step.
+        self._manip_state: ManipulatorState | None = None
+        self._manip_count: int = 0
         self._manip_agent_indices: list[int] = []
+        # Cached manipulator action slices, populated once per env-step.
+        # Keyed by instance_idx in [0, _manip_count).
+        self._manip_action_cache: dict[int, dict[str, torch.Tensor]] = {}
 
         # Precompute EMA weights for momentum agents
         self._fast_ema_weights: torch.Tensor | None = None
@@ -273,7 +277,9 @@ class VectorizedMarketEnv:
         # cannot leave _student_idx stale.
         self._student_idx = self._total_zoo_agents
         self._manip_agent_indices = []
-        self._manip_states = []
+        self._manip_state = None
+        self._manip_count = 0
+        self._manip_action_cache = {}
         self._fast_ema_weights = None
         self._slow_ema_weights = None
         # Clear institutional state; _init_institutional_state inside
@@ -315,16 +321,19 @@ class VectorizedMarketEnv:
                 for _ in range(cfg.count):
                     self._manip_agent_indices.append(agent_idx)
                     agent_idx += 1
-                    # One independent state machine per manipulator instance.
-                    # N=batch_size matches the per-env mid tensor passed to
-                    # step() at the per-instance call site.
-                    self._manip_states.append(ManipulatorState(
-                        N=self.batch_size,
-                        device=self.device,
-                        gen=self._gen,
-                        base_spoof_multiplier=getattr(params, 'base_spoof_multiplier', 10.0),
-                        aggressiveness=cfg.aggressiveness,
-                    ))
+                self._manip_count = cfg.count
+                # Single batched state machine. N = batch_size * count. step()
+                # is called ONCE per env-step, not once per instance, so the
+                # phase counters advance at the correct rate. Per-instance
+                # dispatch slices the (N,) output into count*(batch_size,)
+                # views downstream.
+                self._manip_state = ManipulatorState(
+                    N=self.batch_size * cfg.count,
+                    device=self.device,
+                    gen=self._gen,
+                    base_spoof_multiplier=getattr(params, 'base_spoof_multiplier', 10.0),
+                    aggressiveness=cfg.aggressiveness,
+                )
             elif cfg.agent_type == AgentType.MOMENTUM:
                 fast_span = getattr(cfg.params, 'fast_ema_span', 10) if cfg.params else 10
                 slow_span = getattr(cfg.params, 'slow_ema_span', 50) if cfg.params else 50
@@ -359,8 +368,9 @@ class VectorizedMarketEnv:
 
         # Reset agent state
         self.inventories.zero_()
-        for manip_state in self._manip_states:
-            manip_state.reset()
+        if self._manip_state is not None:
+            self._manip_state.reset()
+        self._manip_action_cache.clear()
 
         # Reset histories
         self.price_history[:] = initial_prices.unsqueeze(-1).expand(-1, -1, 50)
@@ -545,6 +555,11 @@ class VectorizedMarketEnv:
         actions: dict[int, dict[str, torch.Tensor]] = {}
         agent_idx = 0
 
+        # Stateful agents with a single batched state machine must have
+        # .step() invoked EXACTLY ONCE per env-step, regardless of how
+        # many instances the caller iterates. Populate caches upfront.
+        self._precompute_manipulator_actions()
+
         for cfg in self.agent_configs:
             for i in range(cfg.count):
                 asset = i % self.num_assets  # round-robin asset assignment
@@ -572,6 +587,53 @@ class VectorizedMarketEnv:
                 agent_idx += 1
 
         return actions
+
+    def _precompute_manipulator_actions(self) -> None:
+        """Advance the single batched manipulator state machine once per
+        env-step and populate the per-instance action cache.
+
+        The state has N = batch_size * count. We build a concatenated mid
+        tensor of shape (N,) by stacking per-asset mid views, call step()
+        exactly once, then slice the (N,)-shaped outputs into count
+        per-instance (batch_size,)-shaped views keyed by instance_idx.
+
+        Instances use round-robin assets: instance i → asset (i % num_assets).
+        """
+        self._manip_action_cache.clear()
+        if self._manip_state is None or self._manip_count == 0:
+            return
+
+        count = self._manip_count
+        batch = self.batch_size
+
+        # Gather per-instance mid (count asset views). Each ``get_mid_price``
+        # call returns (batch,); stacking gives (count, batch), flattened
+        # to (count * batch,) in row-major = instance-major order.
+        mids = [
+            self.order_book.get_mid_price(i % self.num_assets)
+            for i in range(count)
+        ]
+        mid_stacked = torch.stack(mids, dim=0)  # (count, batch)
+        mid_flat = mid_stacked.reshape(-1)  # (count * batch,)
+
+        side, price, size, has_order, cancel_spoofs, is_market = (
+            self._manip_state.step(mid_flat, self.tick_size)
+        )
+
+        # Each output is (count * batch,). Reshape to (count, batch) and
+        # slice per-instance into the cache. The slice is a view, not a
+        # copy, so cache lookup is O(1) and memory-efficient.
+        for i in range(count):
+            start, end = i * batch, (i + 1) * batch
+            self._manip_action_cache[i] = {
+                "type": "single",
+                "side": side[start:end],
+                "price": price[start:end],
+                "size": size[start:end],
+                "has_order": has_order[start:end],
+                "cancel_spoofs": cancel_spoofs[start:end],
+                "is_market_order": is_market[start:end],
+            }
 
     def _compute_rl_action(
         self,
@@ -723,16 +785,11 @@ class VectorizedMarketEnv:
             }
 
         elif agent_type == AgentType.MANIPULATOR:
-            if instance_idx < len(self._manip_states):
-                side, price, size, has_order, cancel_spoofs, is_market = (
-                    self._manip_states[instance_idx].step(mid, self.tick_size)
-                )
-                return {
-                    "type": "single", "side": side, "price": price,
-                    "size": size, "has_order": has_order,
-                    "cancel_spoofs": cancel_spoofs,
-                    "is_market_order": is_market,
-                }
+            # Read pre-sliced action from cache populated by
+            # _precompute_manipulator_actions at start of env-step.
+            cached = self._manip_action_cache.get(instance_idx)
+            if cached is not None:
+                return cached
 
         # Fallback: no order
         return {
