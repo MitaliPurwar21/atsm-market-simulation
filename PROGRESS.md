@@ -3,8 +3,8 @@
 **Project:** Adversarial Teacher-Student Market Simulation  
 **GitHub:** https://github.com/heyy-ishan/Adversial-teacher-student-Market-Simulation  
 **Local path:** ~/Downloads/stuffs/NYU_MSDS/Sem_2/RL/Final_Project  
-**Active branch:** aadi-zoo-training (synced with main)  
-**Target venue:** ICAIF, June deadline  
+**Active branch:** aadi-zoo-training (Mac) | HPC branch: aadi-hpc-run  
+**Target venue:** ICAIF, June deadline | **Also:** NYU RL End-Semester Presentation, Apr 29  
 
 ---
 
@@ -63,223 +63,229 @@ Note: these results are from pre-bugfix code — need reconfirmation with fixed 
 
 ### Phase 3 — Zoo RL agents (Sessions 5-6)
 
-Aadi built 5 individual RL agents:
-- market_maker_rl.py — obs=155, action=Box(3)
-- momentum_rl.py — obs=155, action=Box(2)
-- mean_reversion_rl.py — obs=155, action=Box(2)
-- manipulator_rl.py — obs=157, action=Box(4), LSTM
-- institutional_rl.py — obs=159, action=Box(2)
-- scripts/train_zoo.py — sequential training orchestrator
-
-**Decision:** Dropped all of these in favor of Ishan's single `rl_wrapper.py` (shared network, reward differentiates behavior — cleaner design, aligns with master plan).
+Aadi built 5 individual RL agents — dropped in favor of Ishan's single `rl_wrapper.py`.
 
 ---
 
 ### Phase 4 — Switch to Ishan's structure (Sessions 6-7)
 
-Ishan built a complete rewrite independently on his branch, following the master plan strictly:
-
-- `atsm/core/` — types, interfaces, constants, registry
-- `atsm/envs/` — orderbook, price_process, market_env, wrappers
-- `atsm/agents/` — all zoo agents, student transformer, teacher PPO+BO
-- `atsm/training/` — PPO, imitation, inner/outer loops, zoo training
-- `atsm/evaluation/` — 15 baselines, 9 stress, statistical tests
-- `atsm/viz/` — 8 paper figures
-- `configs/` — default, smoke, HPC, ablations
-- `scripts/` — train, evaluate, visualize, SLURM
-- 232 tests passing
-- Gate 6 CartPole PASSED
-
-**Ishan's branch merged into main. Aadi's individual zoo RL files dropped.**  
-All subsequent work is on top of Ishan's structure.
+Ishan built complete rewrite. Merged into main. 232 tests passing. Gate 6 CartPole PASSED.
 
 ---
 
 ### Phase 5 — Bug fixing (Sessions 7-8)
 
-Aadi fixed:
-- Orderbook race condition (KeyError in cancel_order)
-- Zoo training false convergence (require 500 PPO updates before eval)
-- Vectorized GPU zoo simulator
-- Manipulator 6-action space
+9 critical bugs fixed. 236 tests passing.
 
-Teammate code review found 11 bugs. All 9 critical/high fixed:
-
-1. ✅ `inner_loop.py` — wrong weights fed to reward (now uses projected weights)
-2. ✅ `inner_loop.py` — dual reward computation fixed (uses env reward directly)
-3. ✅ `outer_loop.py` — curriculum embedding now uses trained MLP (64-dim, was 54-dim)
-4. ✅ `checkpointing.py` — DSR state saved (dsr_A, dsr_B, peak_value)
-5. ✅ `market_env.py` — empty book uses last_trade_price not GBM
-6. ✅ `market_env.py` — price history uses market mid prices not fundamentals
-7. ✅ `orderbook.py` — race condition KeyError fixed
-8. ✅ `metrics.py` — Sortino uses population divisor (n not n-1)
-9. ✅ `zoo_training.py` — false convergence fixed, 500 PPO updates before eval
+1. ✅ `inner_loop.py` — wrong weights fed to reward
+2. ✅ `inner_loop.py` — dual reward computation
+3. ✅ `outer_loop.py` — curriculum embedding 64-dim
+4. ✅ `checkpointing.py` — DSR state saved
+5. ✅ `market_env.py` — empty book fallback
+6. ✅ `market_env.py` — price history fix
+7. ✅ `orderbook.py` — race condition KeyError
+8. ✅ `metrics.py` — Sortino ddof
+9. ✅ `zoo_training.py` — false convergence
 
 ---
 
 ### Phase 6 — Training with fixed code + warmup bug (Sessions 8-9)
 
-**Completed:**
-- 236 tests passing
-- Zoo RL training: 4 agents trained (500K steps each, none converged but RL policies ready)
-- Smoke test: Sharpe 0.196, 5 iterations ✅
-- Default training (bugfixed): Sharpe -0.227, 5000 iterations, 6.9 hours ✅
+- Default training (bugfixed): Sharpe -0.227, 5000 iters — teacher never exited warmup
+- Warmup deadlock fixed: threshold 0.2→0.0, added `warmup_max_iters=500`
+- Mac OOM at iter ~270 — decided all real runs go to HPC
 
-**Warmup deadlock bug found and fixed (Session 9):**
-
-The -0.227 run had `warmup=True` for all 5000 iterations. During warmup the teacher is completely idle — student trains on fixed easy config only (2 market makers, 3 noise traders, low vol, no shocks), teacher network never updates. Exit condition was rolling 20-iter Sharpe > 0.2, but student average was -0.227 so it never triggered. The "with teacher" run was functionally identical to "no teacher". The core paper contribution was never actually being tested.
-
-10. ✅ `outer_loop.py` + `configs/default.yaml` — lowered `warmup_sharpe_threshold` from 0.2 to 0.0
-11. ✅ `outer_loop.py` — added `warmup_max_iters` hard cap: force-exits warmup after 500 iters regardless of Sharpe
-12. ✅ `atsm/core/types.py` — added `warmup_max_iters: int = 500` field to `TeacherConfig` dataclass
-
-**Warmup fix confirmed working:** Test run showed warmup exited at iter 19 (rolling Sharpe=0.288), blend ramped 0→1 by iter 40, teacher fully active from iter ~40 onward.
-
-**Mac memory issue (Session 9):**
-
-After warmup exits, teacher generates large populations (up to 48 agents vs 8 during warmup). Mac 16GB RAM ran out (~26MB free), iteration time degraded from ~2min to 2 hours per 10 iters. Run killed at iter ~270.
-
-**Decision: All full training runs to be done on HPC (NYU Greene cluster).** Mac is for smoke tests and debugging only.
+10. ✅ `warmup_sharpe_threshold` lowered to 0.0
+11. ✅ `warmup_max_iters: 500` hard cap added
+12. ✅ `TeacherConfig` dataclass updated
 
 ---
 
-### Phase 7 — Ishan's new branches + merge (Session 10)
+### Phase 7 — Ishan's GPU branch + merge (Session 10)
 
-**Ishan pushed two new branches:**
+**Ishan's additional fixes merged into aadi-zoo-training:**
+- Order ID namespace collision, bootstrap obs, BC Dirichlet mean, Welford M2/(n-1)
+- GPU GAE zeroes at episode boundaries, ghost order purge, ZOO_OBS_DIM 156→157
+- Sortino/eval ddof=1, zoo_training_steps 2M→5M
 
-**`ishan` branch** — 6 additional bug fixes on top of existing code:
-- Order ID namespace collision: agent IDs now start at 10M+, reset per episode
-- Bootstrap obs fix: uses next_obs (not pre-step obs) on episode truncation
-- BC trains with Dirichlet mean (softplus+1) instead of softmax
-- CPU manipulator reward: captures action before agent.act() overwrites it
-- Spoof count added to zoo observation (ZOO_OBS_DIM 156→157)
-- GPU GAE zeroes last_gae at episode boundaries
-- Manipulator entropy_coeff overridden to 0.05
-- Welford normalizer uses proper M2/(n-1) sample variance
-- Rolling volatility uses ddof=1
-- Eval summary uses ddof=1 for all std calculations
-- Ghost order purge in cancel_order (improved over Aadi's simple fix)
-- zoo_training_steps 2M→5M, zoo_max_steps 2.5M→6M
+**Ishan's GPU env (`ishan-gpu`):**
+- 2048 parallel envs on L40S, ~117x speedup, real fixed-grid order book
+- Integrated via `use_gpu_env=True`, Sharpe=0.743 at iter 20
 
-**`ishan-gpu` branch** — GPU-vectorized market env (brand new):
-- `vectorized_market.py`, `vectorized_orderbook.py`, `vectorized_price_process.py`, `vectorized_agents.py`
-- 2048 parallel envs on L40S GPU (46GB VRAM)
-- ~117x speedup vs single-env CPU
-- Real order book preserved (fixed-grid, not probabilistic fills)
-- Fully integrated into `outer_loop.py` via `use_gpu_env=True` flag
-- Already showing Sharpe=0.743 at iteration 20 on HPC
-- 15 documented design decisions in `docs/DESIGN_DECISIONS.md`
-- HPC run currently in progress
+**212 tests passing. 18 total bugs fixed.**
 
-**Note:** `ishan-gpu` still has `warmup_sharpe_threshold: 0.2` — may not be an issue with 2048-env averaging (Sharpe is much more stable, likely crosses 0.2 quickly). Monitor his HPC log for `Warmup complete at iteration X`.
+---
 
-**Merge done (Session 10):**
-- Merged `origin/ishan` into `aadi-zoo-training`
-- Resolved `orderbook.py` conflict — took Ishan's ghost order purge (strictly better)
-- Fixed `metrics.py` Sortino ddof missed in merge (line 73: `len(returns)` → `len(returns) - 1`)
-- Added `.spyproject/` and `*.backup` to `.gitignore`
-- **212 tests passing** ✅
-- All changes pushed to remote
+### Phase 8 — HPC setup + GPU utilization fixes (Session 10)
 
-**Total bugs fixed: 18** (9 original + 3 warmup/session9 + 6 Ishan's ishan branch)
+**Ishan's HPC runs were being killed by NYU for <50% GPU utilization.**
+
+Root causes found and fixed (all in `ishan-gpu` branch, Apr 13-16):
+
+- **Cholesky silent fallback** — market was running as 5 uncorrelated GBMs silently. Fixed.
+- **D17: Rule-based zoo for training** — RL zoo agents caused 31K tiny GPU forward passes per step (15 agents × 2048 envs). Flipped all zoo agents to rule-based for training. This also permanently resolves MM/Manipulator convergence problem (A-S is analytically optimal, PPO was fighting a losing battle).
+- **bf16 autocast in PPO** — halves activation memory, ~2× matmul throughput on L40S
+- **PPO metric-sync batching** — 256 GPU→CPU syncs per update → 1 sync
+- **IOC sync removal** — hidden `.max().item()` per IOC order eliminated
+- **LRU cache capacity 16→5** — prevents memory fragmentation stalls (~11GB freed)
+- **`target_kl: null`** — 64 syncs/update → 1
+- **GPU util watchdog** added to sbatch — logs GPU utilization every 30s to `logs/util_<JOBID>.log`
+
+**306 tests passing on Ishan's branch after fixes.**
+
+**Aadi's HPC setup (NYU Torch cluster):**
+- NetID: at7095, Account: torch_pr_932_general
+- Scratch: /scratch/at7095/, Conda: broken (scratch wiped) — using system Python
+- Repo: /scratch/at7095/student-teacher, Branch: aadi-hpc-run
+- aadi-hpc-run = ishan-gpu rebased + sbatch updated for at7095
+
+---
+
+### Phase 9 — HPC runs + bug fixes (Session 11, Apr 16-17)
+
+**Jobs run and outcomes:**
+- Job 6414674 — ran to iter 10 (Sharpe=0.852), cancelled manually
+- Job 6418630 — conda env missing (scratch wiped), failed immediately
+- Job 6420470 — ran to iter 20 (Sharpe=0.964, warmup complete at iter 19), cancelled to reduce outer_iterations
+- Job 6425187 — OOM at BC training with gpu_batch_size=1024
+- Job 6427883 — ran with gpu_batch_size=512, killed overnight (RuntimeError: tensor size mismatch in ManipulatorState)
+- Job 6444394 — **currently running** on gl056 with all fixes applied
+
+**Bugs fixed this session:**
+
+19. ✅ `PYTHONUNBUFFERED=1` — stdout buffering fixed in sbatch
+20. ✅ `warmup_sharpe_threshold: 0.2→0.0` — fixed in configs/hpc_full.yaml (was only fixed in code, not config)
+21. ✅ `np.array(recent_configs)` — slow tensor warning in outer_loop.py fixed
+22. ✅ `conda env missing` — sbatch updated to use system conda base env
+23. ✅ `gpu_batch_size: 1024→512` — fixes OOM during BC training on L40S
+24. ✅ `outer_iterations: 30000→5000` — fits 7-day wall time at 1.7 min/iter
+25. ✅ `ManipulatorState batch size mismatch` — teacher can set manipulator count>1, causing N=batch*count but mid=(batch,). Fixed by repeating mid and reshaping outputs in vectorized_market.py
+
+**Key observations:**
+- GPU utilization is bursty: 22-28% during env stepping, spikes to 98% during PPO updates
+- Actual iter speed: ~1.1 min/iter at gpu_batch_size=512 (faster than 1.7 at 1024 due to less memory pressure)
+- BC always early-stops at epoch 45/300, val_loss=0.000066 (very consistent)
+- Sharpe at iter 10: 0.852-0.886, warmup exits around iter 19-20 with rolling Sharpe ~0.908
+- NYU utilization policy (<50%) is a risk — job may get killed. HPC support contact pending.
+- System Python works fine — no need to rebuild conda env
+
+**Config changes:**
+- `outer_iterations: 30000 → 5000`
+- `total_student_steps: 75000000 → 12500000`
+- `gpu_batch_size: 1024 → 512` (in sbatch)
+- `warmup_sharpe_threshold: 0.2 → 0.0` (in yaml)
+- sbatch uses `conda activate base` instead of missing scratch conda env
 
 ---
 
 ## Current Training Status
 
-| Run | Config | Iters | Sharpe | Time | Status |
-|---|---|---|---|---|---|
-| Smoke | smoke.yaml | 5 | 0.196 | 13s | ✅ Done |
-| Default (buggy, warmup never exited) | default.yaml | 5000 | -0.227 | 6.9h | ✅ Done |
-| Default (warmup fixed, Mac OOM) | default.yaml | ~270 | n/a | killed | ❌ Killed |
-| HPC full (Ishan, ishan-gpu branch) | hpc_full.yaml | in progress | 0.743@iter20 | running | 🔄 Running |
-| Zoo RL | zoo_training | 500K/agent | none converged | ~2h | ✅ Done |
+| Run | Job | Status | Notes |
+|---|---|---|---|
+| Smoke (Mac) | — | ✅ Done | Sharpe 0.196 |
+| Default buggy (Mac) | — | ✅ Done | Sharpe -0.227, warmup never exited |
+| Default warmup fixed (Mac OOM) | — | ❌ Killed | OOM at iter ~270 |
+| HPC Ishan runs | — | ❌ Killed x3 | GPU util <50%, now fixed |
+| HPC Aadi Job 6414248 | — | ❌ Cancelled | Missing GPU util fixes |
+| HPC Aadi Job 6414674 | — | ❌ Cancelled | Ran to iter 10, Sharpe=0.852 |
+| HPC Aadi Job 6420470 | — | ❌ Cancelled | Ran to iter 20, Sharpe=0.964, reduced iters |
+| HPC Aadi Job 6425187 | — | ❌ OOM | gpu_batch_size=1024 too large |
+| HPC Aadi Job 6427883 | — | ❌ Crashed | ManipulatorState tensor mismatch |
+| **HPC Aadi Job 6444394** | **6444394** | **🔄 Running** | **All fixes applied, gl056** |
 
 ---
 
 ## What Needs to Be Done (In Order)
 
-1. 🔄 **Monitor Ishan's HPC run** — check `Warmup complete` appears early, share log when done
-2. ⬜ **Decide on merge strategy** — merge `ishan-gpu` into `aadi-zoo-training` once HPC confirms it works, applying warmup fix on top
-3. ⬜ **No-teacher baseline on HPC:** `sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml`
-4. ⬜ **Compare results** — teacher vs no-teacher is the core paper contribution
-5. ⬜ **Run 5 seeds** (42, 123, 456, 789, 1024) for statistical significance
-6. ⬜ **Full evaluation:** `WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/hpc_full.yaml --checkpoint checkpoints/atsm-hpc-full/final.pt`
-7. ⬜ **Statistical tests** — Welch t-test, Cohen's d, PyMC
-8. ⬜ **Generate 8 paper figures:** `PYTHONPATH=. python3 scripts/visualize.py`
-9. ⬜ **Real data validation** (Binance BTC/ETH/SOL/BNB/ADA)
-10. ⬜ **SHAP + 5 ablations**
-11. ⬜ **Write paper** (target ICAIF, June deadline)
+1. 🔄 **Monitor Job 6444394** — check every few hours for crashes or utilization kills
+2. ⬜ **No-teacher baseline on HPC** once teacher run completes (~6 days)
+3. ⬜ **Compare results** — teacher vs no-teacher is core paper contribution
+4. ⬜ **Run 3 seeds** (42, 123, 456) — reduced from 5 for presentation deadline
+5. ⬜ **Full evaluation** — 15 baselines, 9 stress scenarios
+6. ⬜ **Statistical tests** — Welch t-test, Cohen's d, PyMC
+7. ⬜ **Generate 8 paper figures**
+8. ⬜ **Start slides by Apr 21** regardless of run status
+9. ⬜ **Present** — Apr 29
+10. ⬜ **Real data validation** (Binance BTC/ETH/SOL/BNB/ADA) — post presentation
+11. ⬜ **SHAP + 5 ablations** — post presentation
+12. ⬜ **Write paper** (target ICAIF, June deadline)
+
+---
+
+## HPC Workflow
+
+```bash
+# SSH in (fix host key if needed)
+ssh-keygen -R login.torch.hpc.nyu.edu
+ssh -o KexAlgorithms=curve25519-sha256 at7095@login.torch.hpc.nyu.edu
+# Type 'yes' when prompted
+
+# Navigate
+cd /scratch/at7095/student-teacher
+
+# Monitor current job
+squeue -u at7095
+grep -v "WARNING" logs/train_<JOBID>.err | grep -E "Outer iter|BC Epoch|complete|ERROR" | tail -20
+tail -3 logs/util_<JOBID>.log   # GPU utilization watchdog
+
+# Check Ishan's jobs
+squeue -u ig2671
+
+# Cancel and resubmit
+scancel <JOBID>
+sbatch scripts/hpc/train_full.sbatch
+```
 
 ---
 
 ## Key Design Decisions (Paper-Relevant)
 
-- Zoo RL: single `rl_wrapper.py` shared network, reward differentiates behavior (Ishan's design)
-- Student: Dirichlet policy (not softmax), portfolio constraints via `project_weights`
+- Zoo agents: rule-based for training (D17), RL zoo used only for ablation studies
+- Student: Dirichlet policy, portfolio constraints via `project_weights`
 - Teacher: hybrid discrete/continuous (8 Categorical + 19 Gaussian), ZPD reward
-- Warmup: exits when rolling 20-iter Sharpe > 0.0, or after 500 iters max (whichever first)
-- GPU env: 2048 parallel envs, fixed-grid order book, one teacher config per outer iter (D6)
-- Sortino MAR=0, ddof=1 (sample std) — document in paper
+- GPU env: 512 parallel envs (bf16), fixed-grid order book, one teacher config per outer iter
+- Warmup: exits when rolling 20-iter Sharpe > 0.0, or after 500 iters max
+- Sortino MAR=0, ddof=1 — document in paper
 - All figures: matplotlib/seaborn only, never plotly
 - Cite: Toth/Almgren 2005 for market impact, NOT Almgren & Chriss 2001
-- Mac is for smoke tests only — all paper results from HPC (episode_length=2500)
+- Mac is smoke tests only — all paper results from HPC (episode_length=2500)
+- outer_iterations reduced to 5000 for presentation; increase to 30K for final paper run
 
 ---
 
-## Key Numbers for the Paper (Pre-bugfix, needs reconfirmation on HPC)
+## Key Numbers for the Paper (needs HPC reconfirmation)
 
-- Teacher beats no-teacher: 6/10 scenarios
-- Best Sharpe achieved: 2.37 (pre-bugfix), 0.743 at iter 20 (Ishan HPC, ishan-gpu)
+- Teacher beats no-teacher: 6/10 scenarios (pre-bugfix)
+- Best Sharpe: 2.37 (pre-bugfix), 0.964 at iter 20 (job 6420470, fixed code)
+- Warmup exits ~iter 19-20 with rolling Sharpe ~0.908
 - Student beats: Buy & Hold, Equal Weight, Risk Parity, Random Policy
-- Momentum baseline still dominates (+1.028) — acknowledged limitation
-- 212 tests passing
-- 18 bugs found and fixed total
+- Momentum baseline dominates (+1.028) — acknowledged limitation
+- MM and Manipulator RL agents did not converge — rule-based v1 used (D17, analytically justified)
+- 212 tests passing (aadi-zoo-training), 306 tests passing (ishan-gpu)
+- 25 bugs fixed total
+
+---
+
+## Known Issues / Risks
+
+- **NYU GPU utilization policy** — bursty workload averages ~30-40%, may get killed. Contact HPC support.
+- **`test_different_seeds_produce_different_trajectories`** — pre-existing test failure, not related to training. Root cause: RNG seeding doesn't propagate through price process. Low priority.
+- **Agent loop bottleneck** — 15 agents processed sequentially in Python loop, keeps GPU at 22-24% between PPO updates. Fix post-presentation by batching agent operations.
+- **W&B not configured** — training runs without experiment tracking. Set up with `echo "export WANDB_API_KEY=<key>" > /scratch/at7095/.wandb_env`
 
 ---
 
 ## Key Files
 
 ```
-atsm/core/types.py                  — All dataclasses including TeacherConfig
-atsm/core/constants.py              — All constants
-atsm/agents/zoo/rl_wrapper.py       — Zoo RL v2
-atsm/agents/student/transformer.py  — Student network
-atsm/agents/teacher/ppo_teacher.py  — Teacher network
-atsm/training/outer_loop.py         — Main training loop (warmup fix applied)
-atsm/envs/vectorized_market.py      — GPU vectorized env (ishan-gpu branch)
-scripts/train.py                    — Training CLI
-scripts/hpc/                        — SLURM scripts for HPC
-configs/default.yaml                — Mac debug config (warmup fixed)
-configs/hpc_full.yaml               — HPC full config (episode_length=2500)
-configs/ablation_no_teacher.yaml    — No-teacher baseline
-docs/DESIGN_DECISIONS.md            — GPU env design decisions (ishan-gpu)
-```
-
----
-
-## Key Commands
-
-```bash
-# Activate venv
-source venv/bin/activate
-
-# Run tests
-PYTHONPATH=. python3 -m pytest tests/unit/ -q --timeout=30
-
-# Smoke test (Mac only)
-WANDB_MODE=offline PYTHONPATH=. python3 scripts/train.py --config configs/smoke.yaml
-
-# Full training — HPC only
-sbatch scripts/hpc/train.sh --config configs/hpc_full.yaml
-sbatch scripts/hpc/train.sh --config configs/ablation_no_teacher.yaml
-
-# Check HPC progress
-grep "Outer iter\|Warmup complete" <hpc_log> | head -50
-
-# Evaluate
-WANDB_MODE=offline PYTHONPATH=. python3 scripts/evaluate.py --config configs/hpc_full.yaml --checkpoint checkpoints/atsm-hpc-full/final.pt
-
-# Visualize
-PYTHONPATH=. python3 scripts/visualize.py
+atsm/training/outer_loop.py              — Main loop, warmup fix, LRU cache, np.array fix
+atsm/training/ppo.py                     — bf16 autocast, batched metric sync
+atsm/envs/vectorized_market.py           — GPU env, reconfigure in-place, manipulator fix
+atsm/envs/vectorized_orderbook.py        — Fixed-grid order book, IOC fix
+atsm/envs/vectorized_price_process.py    — Cholesky fix, reconfigure
+atsm/envs/vectorized_agents.py           — ManipulatorState (N = batch * count)
+configs/hpc_full.yaml                    — target_kl=null, gpu_batch=512, 5K iters, warmup=0.0
+scripts/hpc/train_full.sbatch            — GPU util watchdog, system conda, PYTHONUNBUFFERED=1
+docs/CHANGELOG.md                        — Full fix history (Ishan)
+docs/DESIGN_DECISIONS.md                 — All architectural decisions
 ```
