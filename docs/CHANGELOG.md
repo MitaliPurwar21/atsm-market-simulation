@@ -1,5 +1,101 @@
 # Changelog
 
+## 2026-04-16: per-instance manipulator + institutional state (ishan-gpu)
+
+### Context
+Job 6415429 crashed at outer-loop iter 0 (~1 hour into HPC run) with `RuntimeError: The size of tensor a (512) must match the size of tensor b (1536) at non-singleton dimension 0` in `ManipulatorState.step()` at `vectorized_agents.py:550`. Stack: `_run_student_episode_gpu` → `env.step` → `_compute_all_agent_actions` → `_compute_rule_based_action` → manipulator branch.
+
+### Root cause — TWO bugs revealed by teacher curriculum bumping cfg.count
+1. **Manipulator (crash)**: `ManipulatorState` was constructed with `N=batch_size*cfg.count` (1536) under the assumption that `step()` would be called ONCE per env-step returning all flat actions. Real caller at `_compute_all_agent_actions` loops `cfg.count` times and calls `_compute_rule_based_action` PER instance, each passing `mid` of shape `(batch_size,)` = (512,). At cfg.count=1, N=batch_size and broadcast accidentally worked. At cfg.count>1, broadcast failed. Compounding: per-instance .step() calls advanced `steps_remaining` for ALL N instances every call → 3× faster phase progression than intended.
+2. **Institutional (silent dup)**: `_compute_rule_based_action` hardcoded `inst_idx = 0  # simplified — assumes single inst config`. At cfg.count>1, every institutional instance read slot 0 of `_inst_remaining_target` / `_inst_vol_history`, producing identical orders (no crash, semantically wrong).
+
+### Fix (Fix A — minimal diff, semantically correct)
+Refactored to per-instance state, matching existing per-instance dispatch pattern.
+
+`atsm/envs/vectorized_market.py`:
+1. `__init__` line 142: `_manip_state: ManipulatorState | None` → `_manip_states: list[ManipulatorState]`.
+2. `reconfigure` line 276: clear list instead of None-set.
+3. `_setup_agent_params` lines 308-322: build `cfg.count` separate `ManipulatorState(N=batch_size, ...)` instances, append to list.
+4. `reset` lines 361-362: loop `for ms in self._manip_states: ms.reset()`.
+5. `_compute_all_agent_actions` line 564: pass `instance_idx=i` to `_compute_rule_based_action`.
+6. `_compute_rule_based_action` line 624: added `instance_idx: int = 0` param. Docstring documents stateful vs stateless agents.
+7. Manipulator branch lines 725-734: use `self._manip_states[instance_idx].step(...)`.
+8. Institutional branch lines 698-702: `inst_idx = instance_idx` (replaces hardcoded 0).
+
+### Audit of other agents
+- **Noise**: stateless `compute_noise_actions(mid, ...)` — SAFE at any cfg.count.
+- **MM/Momentum/MR**: pure functions reading `inv = self.inventories[:, agent_idx, asset]` — already per-instance via agent_idx indexing. SAFE.
+
+### Why MM/momentum/MR had no analogous bug
+Their state lives in `self.inventories[:, agent_idx, asset]` indexed by global agent_idx (already per-instance). Manipulator + institutional held parallel-slot state structures that the caller never indexed.
+
+### Files
+- `atsm/envs/vectorized_market.py` — 8 edit sites
+- No test changes (ManipulatorState class API unchanged; only consumer refactored)
+
+### Status
+Fix applied locally. Job 6415429 already dead. Next sbatch picks up corrected code.
+
+## 2026-04-16: guard W&B callback against transient failures (ishan-gpu)
+
+### Context
+Code review (python-reviewer agent, post wire-callback commit) flagged unguarded `_log_callback` as BLOCKING for multi-day HPC runs. Any `wandb.log` exception (network blip, rate limit, schema mismatch, transient API outage) would propagate up through `train_outer_loop` and kill the run. Fired every iter — first failure terminates entire 7-day job.
+
+### Fix
+1. `scripts/train.py` `_log_callback`: wrapped `_wandb.log(metrics)` in try/except. On failure → `logger.warning` + drop metrics, continue.
+2. `atsm/training/outer_loop.py` callback invocation site: defence-in-depth try/except around `log_callback({...})`. Survives any caller-supplied callback that doesn't self-guard.
+
+### Why both sides
+Callers may pass non-W&B callbacks. Outer-loop guard ensures resilience independent of caller hygiene. Caller-side guard logs the actual W&B exception detail (better for debugging W&B-specific issues).
+
+### Files
+- `scripts/train.py` — try/except around `_wandb.log`
+- `atsm/training/outer_loop.py` — try/except around `log_callback(...)`
+
+## 2026-04-16: wire W&B per-iter callback (ishan-gpu)
+
+### Context
+Job 6415429 W&B run showed System(22) panel only. No Charts panel with training metrics (student_sharpe, teacher_reward, blend_ratio). User confused why only GPU system metrics visible.
+
+### Root cause
+`_log_callback` defined at `scripts/train.py:219` but NEVER passed to `train_outer_loop()`. `train_outer_loop` signature had no `log_callback` parameter. Per-iter metrics written to `history` dict only — never flushed to W&B. Only the final summary at `scripts/train.py:262` would reach W&B, firing at run completion (days later).
+
+### Fix
+1. `atsm/training/outer_loop.py`:
+   - Added `Callable` to `typing` imports.
+   - Added `log_callback: Callable[[dict], None] | None = None` param to `train_outer_loop()` signature.
+   - Inside outer loop after history.append block, invoke `log_callback({...})` with iteration + all per-iter metrics (sharpe, return, sortino, drawdown, teacher_reward, blend_ratio, warmup_complete).
+2. `scripts/train.py`:
+   - Pass `log_callback=_log_callback` to `train_outer_loop()` call.
+
+### Effect
+Current job 6415429 unaffected (runs old code; System-only W&B for this run). Next run gets live per-iter charts. Iter-level metrics flushed every outer iter → W&B Charts panel populates in real time.
+
+### Files
+- `atsm/training/outer_loop.py` — param + call site
+- `scripts/train.py` — pass callback
+
+## 2026-04-16: sbatch zoo step cleanup (ishan-gpu)
+
+### Context
+Job 6415429 log printed "Training zoo agents to RL v2..." then "Zoo training complete" in 19s. Misleading — D17 config has `rl_enabled=false` for all 4 RL-eligible zoo types, so `train_all_zoo_agents` skipped every config at the `if not config.rl_enabled: continue` gate. Zero checkpoints written. Path mismatch compounded: script saved to `zoo_checkpoints/` but sbatch checked `zoo_checkpoints/atsm-hpc-full/` — skip-branch never fired.
+
+### Root cause
+Stale sbatch block from pre-D17 era (when zoo was RL). Rule-based migration updated config + comments in outer block but left Step 1 RL-training invocation + misleading echo intact.
+
+### Fix
+`scripts/hpc/train_full.sbatch` Step 1:
+1. Commented out `python scripts/train_zoo.py ...` call (no-op under rule-based config, 19s wasted on Python import/config load).
+2. Replaced echo with truthful "Skipping zoo RL training — D17 rule-based zoo (rl_enabled=false)".
+3. Fixed path bug inside commented block: `--output-dir "$ZOO_DIR"` (was `zoo_checkpoints` — skip-branch would have been dead even with RL).
+4. Kept `ZOO_DIR` var — still passed to `train.py --zoo-checkpoints`, `load_zoo_checkpoints` returns `{}`, `VectorizedMarketEnv.trained_zoo_networks` check at line 544 falls to `_compute_rule_based_action`.
+
+### Effect
+Current job 6415429 unaffected (running prior version). Next sbatch saves 19s and logs honest state.
+
+### Files
+- `scripts/hpc/train_full.sbatch` — Step 1 block rewritten
+
 ## 2026-04-16: gpu_batch 1024→512 + dropout disabled (ishan-gpu)
 
 ### Context

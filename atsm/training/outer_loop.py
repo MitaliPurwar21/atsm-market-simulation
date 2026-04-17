@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -162,6 +162,7 @@ def train_outer_loop(
     trained_zoo_networks: dict | None = None,
     use_gpu_env: bool = False,
     gpu_batch_size: int = 2048,
+    log_callback: Callable[[dict], None] | None = None,
 ) -> dict[str, list[float]]:
     """Run the teacher-student co-training outer loop.
 
@@ -524,6 +525,25 @@ def train_outer_loop(
         history["teacher_reward"].append(teacher_reward)
         history["blend_ratio"].append(blend_ratio)
         history["warmup_complete"].append(float(warmup_complete))
+
+        # Emit per-iter metrics to external logger (e.g. W&B) if wired.
+        # Guard: callback failures must not kill the outer loop. Defence-
+        # in-depth alongside the caller-side guard in scripts/train.py.
+        if log_callback is not None:
+            try:
+                log_callback({
+                    "iteration": iteration + 1,
+                    "student_sharpe": episode_sharpe,
+                    "student_return": episode_return,
+                    "student_sortino": episode_metrics["sortino"],
+                    "student_drawdown": episode_metrics["max_drawdown"],
+                    "teacher_reward": teacher_reward,
+                    "blend_ratio": blend_ratio,
+                    "warmup_complete": float(warmup_complete),
+                })
+            except Exception as e:  # noqa: BLE001 — intentional broad catch
+                logger.warning("log_callback raised (iter %d dropped): %s",
+                               iteration + 1, e)
 
         if (iteration + 1) % 10 == 0:
             recent_sharpe = (

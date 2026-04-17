@@ -81,22 +81,29 @@ if [ -f "${CKPT_DIR}/final.pt" ]; then
     exit 0
 fi
 
-# --- Step 1: Train zoo agents to RL v2 (~15 min on L40S, ~80% GPU) ---
-# 4 types get RL: market_maker, momentum, mean_reversion, manipulator
-# 2 types stay rule-based: noise (random by design), institutional (TWAP)
-# Result: 9 RL + 6 rule-based = 15 agents
+# --- Step 1: Zoo agents — D17 RULE-BASED (no RL training) ---
+# configs/hpc_full.yaml sets rl_enabled=false for all 4 RL-eligible types
+# (market_maker, momentum, mean_reversion, manipulator). Rule-based paths:
+# Avellaneda-Stoikov MM / OU mean-reversion / EMA momentum / state-machine
+# manipulator. Noise (random) + institutional (TWAP) already rule-based.
+# Result: 0 RL + 15 rule-based = 15 agents. Zero checkpoints needed.
+# ZOO_DIR still passed to train.py; load_zoo_checkpoints returns {} → rule
+# path in VectorizedMarketEnv.trained_zoo_networks check.
+# To re-enable RL zoo: flip rl_enabled=true in config, uncomment block below,
+# and fix --output-dir path (was zoo_checkpoints, should be $ZOO_DIR).
 ZOO_DIR="zoo_checkpoints/atsm-hpc-full"
-if [ -d "$ZOO_DIR" ] && [ "$(ls -A $ZOO_DIR/*.pt 2>/dev/null)" ]; then
-    echo "Zoo checkpoints found — skipping zoo training"
-else
-    echo "Training zoo agents to RL v2..."
-    python scripts/train_zoo.py \
-        --config configs/hpc_full.yaml \
-        --output-dir zoo_checkpoints \
-        --device cuda \
-        --log-level INFO
-    echo "Zoo training complete at: $(date)"
-fi
+echo "Skipping zoo RL training — D17 rule-based zoo (rl_enabled=false)"
+# if [ -d "$ZOO_DIR" ] && [ "$(ls -A $ZOO_DIR/*.pt 2>/dev/null)" ]; then
+#     echo "Zoo checkpoints found — skipping zoo training"
+# else
+#     echo "Training zoo agents to RL v2..."
+#     python scripts/train_zoo.py \
+#         --config configs/hpc_full.yaml \
+#         --output-dir "$ZOO_DIR" \
+#         --device cuda \
+#         --log-level INFO
+#     echo "Zoo training complete at: $(date)"
+# fi
 
 # --- Step 2+3: BC pre-training + Outer loop with GPU market env ---
 # --gpu-env enables VectorizedMarketEnv (1024 parallel envs on GPU)

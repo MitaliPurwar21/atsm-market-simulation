@@ -132,8 +132,14 @@ class VectorizedMarketEnv:
             seed=seed + 1,
         )
 
-        # Manipulator state machine (if any manipulators)
-        self._manip_state: ManipulatorState | None = None
+        # Manipulator state machines — one per manipulator instance.
+        # Each instance gets its own (batch_size,) state machine to keep
+        # phase/direction/steps_remaining independent. Earlier design used
+        # a single state with N=batch_size*count, which (a) crashed at
+        # count>1 due to mid (batch_size,) not broadcasting against
+        # internal (N,) tensors, and (b) advanced steps_remaining for ALL
+        # instances on every per-instance step() call.
+        self._manip_states: list[ManipulatorState] = []
         self._manip_agent_indices: list[int] = []
 
         # Precompute EMA weights for momentum agents
@@ -267,7 +273,7 @@ class VectorizedMarketEnv:
         # cannot leave _student_idx stale.
         self._student_idx = self._total_zoo_agents
         self._manip_agent_indices = []
-        self._manip_state = None
+        self._manip_states = []
         self._fast_ema_weights = None
         self._slow_ema_weights = None
         # Clear institutional state; _init_institutional_state inside
@@ -305,17 +311,20 @@ class VectorizedMarketEnv:
         agent_idx = 0
         for cfg in self.agent_configs:
             if cfg.agent_type == AgentType.MANIPULATOR:
+                params = cfg.params if cfg.params is not None else type(cfg.params)()
                 for _ in range(cfg.count):
                     self._manip_agent_indices.append(agent_idx)
                     agent_idx += 1
-                params = cfg.params if cfg.params is not None else type(cfg.params)()
-                self._manip_state = ManipulatorState(
-                    N=self.batch_size * cfg.count,
-                    device=self.device,
-                    gen=self._gen,
-                    base_spoof_multiplier=getattr(params, 'base_spoof_multiplier', 10.0),
-                    aggressiveness=cfg.aggressiveness,
-                )
+                    # One independent state machine per manipulator instance.
+                    # N=batch_size matches the per-env mid tensor passed to
+                    # step() at the per-instance call site.
+                    self._manip_states.append(ManipulatorState(
+                        N=self.batch_size,
+                        device=self.device,
+                        gen=self._gen,
+                        base_spoof_multiplier=getattr(params, 'base_spoof_multiplier', 10.0),
+                        aggressiveness=cfg.aggressiveness,
+                    ))
             elif cfg.agent_type == AgentType.MOMENTUM:
                 fast_span = getattr(cfg.params, 'fast_ema_span', 10) if cfg.params else 10
                 slow_span = getattr(cfg.params, 'slow_ema_span', 50) if cfg.params else 50
@@ -350,8 +359,8 @@ class VectorizedMarketEnv:
 
         # Reset agent state
         self.inventories.zero_()
-        if self._manip_state is not None:
-            self._manip_state.reset()
+        for manip_state in self._manip_states:
+            manip_state.reset()
 
         # Reset histories
         self.price_history[:] = initial_prices.unsqueeze(-1).expand(-1, -1, 50)
@@ -552,6 +561,7 @@ class VectorizedMarketEnv:
                 else:
                     action = self._compute_rule_based_action(
                         cfg.agent_type, cfg, mid, inv, price_hist, asset,
+                        instance_idx=i,
                     )
 
                 # Store asset as a Python int to avoid a .item() round-trip
@@ -611,8 +621,14 @@ class VectorizedMarketEnv:
         inventory: torch.Tensor,
         price_history: torch.Tensor,
         asset: int,
+        instance_idx: int = 0,
     ) -> dict[str, torch.Tensor]:
-        """Compute rule-based agent action as tensor ops."""
+        """Compute rule-based agent action as tensor ops.
+
+        instance_idx selects per-instance state for stateful agents
+        (manipulator state machine, institutional remaining-target slot).
+        Stateless agents (MM, momentum, MR, noise) ignore it.
+        """
         if agent_type == AgentType.MARKET_MAKER:
             params = cfg.params
             bid, ask, bid_qty, ask_qty, bid_mask, ask_mask = compute_mm_rule_based(
@@ -679,7 +695,11 @@ class VectorizedMarketEnv:
             }
 
         elif agent_type == AgentType.INSTITUTIONAL:
-            inst_idx = 0  # simplified — assumes single inst config
+            # Per-instance index into _inst_remaining_target / _inst_vol_history
+            # (shape (batch_size, n_inst[, 20])). Earlier code hardcoded
+            # inst_idx=0 — at cfg.count>1 every institutional instance read
+            # slot 0 and behaved identically (silent duplication, no crash).
+            inst_idx = instance_idx
             if self._inst_remaining_target is not None:
                 remaining = self._inst_remaining_target[:, inst_idx]
             else:
@@ -703,9 +723,9 @@ class VectorizedMarketEnv:
             }
 
         elif agent_type == AgentType.MANIPULATOR:
-            if self._manip_state is not None:
-                side, price, size, has_order, cancel_spoofs, is_market = self._manip_state.step(
-                    mid, self.tick_size,
+            if instance_idx < len(self._manip_states):
+                side, price, size, has_order, cancel_spoofs, is_market = (
+                    self._manip_states[instance_idx].step(mid, self.tick_size)
                 )
                 return {
                     "type": "single", "side": side, "price": price,

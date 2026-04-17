@@ -217,8 +217,13 @@ def main() -> None:
             logger.warning("wandb not installed — skipping experiment tracking")
 
     def _log_callback(metrics: dict) -> None:
+        # Guard: a transient W&B failure (network blip, rate limit, schema drift)
+        # must NOT kill a multi-day HPC run. Log + swallow.
         if _wandb is not None:
-            _wandb.log(metrics)
+            try:
+                _wandb.log(metrics)
+            except Exception as e:  # noqa: BLE001 — intentional broad catch
+                logger.warning("W&B log failed (iter metrics dropped): %s", e)
 
     # Load trained zoo networks if available
     trained_zoo_networks = None
@@ -246,6 +251,7 @@ def main() -> None:
         trained_zoo_networks=trained_zoo_networks,
         use_gpu_env=args.gpu_env,
         gpu_batch_size=args.gpu_batch_size,
+        log_callback=_log_callback,
     )
     elapsed = time.time() - start
 
