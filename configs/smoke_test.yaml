@@ -1,0 +1,113 @@
+agents:
+- agent_type: market_maker
+  aggressiveness: 1.0
+  count: 3
+  rl_enabled: false
+- agent_type: momentum
+  aggressiveness: 1.0
+  count: 3
+  rl_enabled: false
+- agent_type: mean_reversion
+  aggressiveness: 1.0
+  count: 2
+  rl_enabled: false
+- agent_type: manipulator
+  aggressiveness: 1.0
+  count: 1
+  rl_enabled: false
+- agent_type: noise
+  aggressiveness: 1.0
+  count: 4
+  rl_enabled: false
+- agent_type: institutional
+  aggressiveness: 1.0
+  count: 2
+  rl_enabled: false
+evaluation:
+  num_eval_episodes: 2
+  seeds:
+  - 42
+  - 123
+market:
+  drifts:
+  - 0.0001
+  - 8.0e-05
+  - 0.00012
+  - 9.0e-05
+  - 0.00011
+  episode_length: 100
+  fee_rate: 0.001
+  initial_cash: 1000000.0
+  initial_prices:
+  - 100.0
+  - 100.0
+  - 100.0
+  - 100.0
+  - 100.0
+  num_assets: 5
+  regime:
+    initial: bull
+  tick_size: 0.01
+  volatilities:
+  - 0.002
+  - 0.0018
+  - 0.0022
+  - 0.0025
+  - 0.0015
+name: atsm-smoke-test
+ppo:
+  clip_eps: 0.2
+  entropy_coeff: 0.005
+  gae_lambda: 0.95
+  gamma: 0.997
+  lr: 0.00025
+  max_grad_norm: 0.5
+  num_minibatches: 4
+  rollout_length: 100
+  seq_len: 32
+  target_kl: null
+  update_epochs: 2
+  value_coeff: 0.5
+seed: 42
+student:
+  dim_ff: 1024
+  drawdown_penalty: 0.5
+  drawdown_threshold: 0.08
+  dropout: 0.05
+  dsr_eta: 0.005
+  hidden_dim: 256
+  imitation_batch_size: 64
+  imitation_epochs: 2
+  imitation_lr: 0.0002
+  imitation_pretrain: true
+  lr: 0.00025
+  lstm_hidden: 256
+  max_single_asset_weight: 0.3
+  min_cash_weight: 0.05
+  num_heads: 8
+  num_layers: 4
+  turnover_penalty: 0.001
+teacher:
+  burn_in_iterations: 5
+  collapse_entropy_threshold: 0.3
+  collapse_patience: 300
+  difficulty_weight: 0.3
+  diversity_weight: 0.2
+  entropy_coeff: 0.05
+  improvement_weight: 0.5
+  initial_random_configs: 10
+  lr: 0.0002
+  type: ppo
+  warmup_sharpe_threshold: 0.0
+  zpd_sigma: 0.25
+  zpd_target_base: 0.2
+  zpd_target_slope: 0.3
+training:
+  checkpoint_every: 10
+  eval_every: 5
+  outer_iterations: 10
+  total_student_steps: 1000
+  zoo_eval_interval: 500
+  zoo_eval_window: 10
+  zoo_max_steps: 2000
+  zoo_training_steps: 1000
