@@ -820,14 +820,15 @@ class VectorizedOrderBook:
             2, asset_indices, ar_opp_new,
         )
 
-        # Subtract filled from opp-side levels. Scatter per_level_fill
-        # back onto the L-wide window, then index_copy_ to write all
-        # assets at once.
-        pf_full = torch.zeros(B, A, TOTAL_LEVELS, device=self.device)
-        pf_full.scatter_(2, gather_idx, per_level_fill)
-        levels_opp_new = (levels_opp - pf_full).clamp(min=0)
+        # Subtract filled from opp-side levels. scatter_add_ with a
+        # negated source fuses the "build delta + subtract" pattern into
+        # one kernel and avoids the (B, A, TOTAL_LEVELS) scratch alloc
+        # per call. levels_opp is already a fresh tensor from
+        # levels.index_select above, so the in-place op is local.
+        levels_opp.scatter_add_(2, gather_idx, -per_level_fill)
+        levels_opp.clamp_(min=0)
         self.levels[:, :, opp_side, :].index_copy_(
-            1, asset_indices, levels_opp_new,
+            1, asset_indices, levels_opp,
         )
 
         # Rest unfilled remainder on same-side at one level per (env,
@@ -859,15 +860,12 @@ class VectorizedOrderBook:
             2, rest_level.unsqueeze(-1), rest_qty.unsqueeze(-1),
         )
         self.levels[:, :, side, :].index_add_(1, asset_indices, rest_delta)
-        # agent_resting: add at [:, agent_idx, asset_indices, side, :].
-        # Use advanced indexing to grab the (B, A, L) slice for this
-        # single agent, add rest_delta, then index_copy back.
-        ar_side_agent = self.agent_resting[:, agent_idx, :, side, :]  # (B, num_assets, L)
-        ar_side_agent_sub = ar_side_agent.index_select(
-            1, asset_indices,
-        )  # (B, A, L)
-        ar_side_agent.index_copy_(
-            1, asset_indices, ar_side_agent_sub + rest_delta,
+        # agent_resting: add rest_delta into [:, agent_idx, :, side, :]
+        # at asset_indices columns. index_add_ on the view is safe
+        # (agent_idx and side are scalar int slices — the view shares
+        # storage with the parent tensor, so in-place writes propagate).
+        self.agent_resting[:, agent_idx, :, side, :].index_add_(
+            1, asset_indices, rest_delta,
         )
 
         return total_filled, vwap_out, fee_out
