@@ -659,6 +659,195 @@ class VectorizedOrderBook:
                 self.agent_resting[b, agent_idx, asset, side, rl] += order_qty
         return filled_qty, vwap_out, fee_out
 
+    def submit_limit_orders_multi_asset(
+        self,
+        asset_indices: torch.Tensor,
+        agent_idx: int,
+        side: int,
+        price: torch.Tensor,
+        qty: torch.Tensor,
+        fee_rate: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Multi-asset limit-order submission for a single agent.
+
+        Vectorized across asset dim via torch.gather on the level-window
+        indices. Cross-asset submits for ONE agent touch disjoint asset
+        slices of ``levels``/``agent_resting`` so fusion is bit-exact vs
+        a per-asset loop (verified against tests/unit/test_refactor_
+        equivalence.py golden).
+
+        Fast path requires per-asset offsets to be uniform across the
+        batch dim (``refresh_uniform_cache`` guarantees this between
+        ``maybe_recenter`` calls). Non-uniform offsets fall back to the
+        per-asset loop over submit_limit_order, which itself has a slow
+        per-env fallback — this preserves the exact semantics the
+        scalar-asset path exhibits today.
+
+        Args:
+            asset_indices: 1-D long tensor of asset indices, shape (A,).
+            agent_idx: Agent slot to credit for resting orders.
+            side: BID or ASK (scalar — same for all assets in this call).
+            price: (batch_size, A) limit prices per (env, asset).
+            qty: (batch_size, A) order quantities per (env, asset).
+            fee_rate: Fee fraction.
+
+        Returns:
+            filled, vwap, fee — each shape (batch_size, A).
+        """
+        num_assets_in = asset_indices.shape[0]
+        opp_side = ASK if side == BID else BID
+
+        # Uniformity check across batch for every requested asset.
+        # self.offsets: (batch_size, num_assets).
+        offs_per_asset = self.offsets.index_select(1, asset_indices)  # (B, A)
+        first_row = offs_per_asset[0:1]
+        uniform = torch.equal(offs_per_asset, first_row.expand_as(offs_per_asset))
+        if not uniform:
+            # Slow fallback: per-asset loop (each call has its own per-env
+            # slow path handling). Rare — only fires immediately after a
+            # re-center that divergently shifted offsets.
+            filled = torch.zeros(
+                self.batch_size, num_assets_in, device=self.device,
+            )
+            vwap = torch.zeros_like(filled)
+            fee = torch.zeros_like(filled)
+            for a_out, a_idx in enumerate(asset_indices.tolist()):
+                f, v, fe = self.submit_limit_order(
+                    asset=a_idx,
+                    agent_idx=agent_idx,
+                    side=side,
+                    price=price[:, a_out],
+                    qty=qty[:, a_out],
+                    fee_rate=fee_rate,
+                )
+                filled[:, a_out] = f
+                vwap[:, a_out] = v
+                fee[:, a_out] = fe
+            return filled, vwap, fee
+
+        # Fast path: uniform offsets per asset across batch.
+        o_vec = first_row.squeeze(0).long()  # (A,)
+        B = self.batch_size
+        A = num_assets_in
+        W = USABLE_LEVELS
+
+        anchors = self.anchor_prices.index_select(1, asset_indices)  # (B, A)
+        price_rounded = self._round_price(price)  # (B, A)
+
+        # Per-(env, asset) crossing depth. Clamp to USABLE_LEVELS.
+        if side == BID:
+            max_cross = torch.round(
+                (price_rounded - anchors) / self.tick_size,
+            ).long().clamp(0, W)
+        else:
+            max_cross = torch.round(
+                (anchors - price_rounded) / self.tick_size,
+            ).long().clamp(0, W)
+
+        # Gather indices for the window [o : o+W] per asset.
+        window = torch.arange(W, device=self.device).view(1, 1, W)
+        o_broadcast = o_vec.view(1, A, 1)
+        gather_idx = (o_broadcast + window).expand(B, A, W)  # (B, A, W)
+
+        # Extract opp-side slice of levels: (B, A, L) -> gather -> (B, A, W).
+        levels_opp = self.levels[:, :, opp_side, :].index_select(1, asset_indices)
+        opp_slice = levels_opp.gather(2, gather_idx)
+
+        level_idx_w = torch.arange(W, device=self.device).view(1, 1, W)
+        valid_mask_f = (level_idx_w < max_cross.unsqueeze(-1)).float()
+        masked_opp = opp_slice * valid_mask_f
+
+        cumqty = torch.cumsum(masked_opp, dim=2)
+        capped = torch.minimum(cumqty, qty.unsqueeze(-1))
+        per_level_fill = torch.diff(
+            capped, dim=2,
+            prepend=torch.zeros(B, A, 1, device=self.device),
+        )
+        per_level_fill = per_level_fill * valid_mask_f
+
+        # Level prices per (env, asset, level).
+        if opp_side == ASK:
+            level_prices = (
+                anchors.unsqueeze(-1)
+                + (level_idx_w.float() + 1) * self.tick_size
+            )
+        else:
+            level_prices = (
+                anchors.unsqueeze(-1)
+                - (level_idx_w.float() + 1) * self.tick_size
+            )
+
+        total_filled = per_level_fill.sum(dim=2)  # (B, A)
+        fill_value = (per_level_fill * level_prices).sum(dim=2)  # (B, A)
+        has_fill = total_filled > 0
+        vwap_out = torch.where(
+            has_fill,
+            fill_value / total_filled.clamp(min=1e-12),
+            torch.zeros_like(total_filled),
+        )
+        fee_out = vwap_out * total_filled * fee_rate * has_fill.float()
+        remaining_qty = qty - total_filled
+
+        # Pro-rata deduction on opp-side agent_resting slice: compute
+        # (1 - ratio) multiplier scattered back into the full-L grid so
+        # it broadcasts correctly over the num_agents dim.
+        ratio = per_level_fill / opp_slice.clamp(min=1e-12)  # (B, A, W)
+        mult_full = torch.ones(B, A, TOTAL_LEVELS, device=self.device)
+        mult_full.scatter_(2, gather_idx, 1.0 - ratio)
+
+        # Apply pro-rata multiplier to every agent's opp-side resting at
+        # these assets. Select-copy-write to avoid non-contiguous slice
+        # assignment; write_back into self.agent_resting via index_copy.
+        ar_sub = self.agent_resting.index_select(2, asset_indices).clone()
+        # ar_sub: (B, num_agents, A, 2, L). Multiply opp_side slice.
+        ar_sub[:, :, :, opp_side, :] = (
+            ar_sub[:, :, :, opp_side, :] * mult_full.unsqueeze(1)
+        )
+        # Write back each asset column.
+        for a_out, a_idx in enumerate(asset_indices.tolist()):
+            self.agent_resting[:, :, a_idx, :, :] = ar_sub[:, :, a_out, :, :]
+
+        # Subtract filled from opp-side levels, clamp to avoid negatives.
+        levels_opp_new = levels_opp.clone()
+        # Scatter-subtract per_level_fill back onto window slots of L-wide row.
+        pf_full = torch.zeros(B, A, TOTAL_LEVELS, device=self.device)
+        pf_full.scatter_(2, gather_idx, per_level_fill)
+        levels_opp_new = (levels_opp_new - pf_full).clamp(min=0)
+        for a_out, a_idx in enumerate(asset_indices.tolist()):
+            self.levels[:, a_idx, opp_side, :] = levels_opp_new[:, a_out, :]
+
+        # Rest unfilled remainder on same-side at one level.
+        rest_mask_f = (remaining_qty > 1e-12).float()  # (B, A)
+        if side == BID:
+            rest_level = (
+                torch.round(
+                    (anchors - price_rounded) / self.tick_size,
+                ).long() - 1
+                + o_vec.view(1, A)
+            )
+        else:
+            rest_level = (
+                torch.round(
+                    (price_rounded - anchors) / self.tick_size,
+                ).long() - 1
+                + o_vec.view(1, A)
+            )
+        rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)
+        rest_qty = remaining_qty * rest_mask_f  # (B, A)
+
+        # scatter_add_ onto levels same-side and agent_resting.
+        rest_idx = rest_level.unsqueeze(-1)  # (B, A, 1)
+        rest_src = rest_qty.unsqueeze(-1)  # (B, A, 1)
+        for a_out, a_idx in enumerate(asset_indices.tolist()):
+            self.levels[:, a_idx, side, :].scatter_add_(
+                1, rest_idx[:, a_out, :], rest_src[:, a_out, :],
+            )
+            self.agent_resting[:, agent_idx, a_idx, side, :].scatter_add_(
+                1, rest_idx[:, a_out, :], rest_src[:, a_out, :],
+            )
+
+        return total_filled, vwap_out, fee_out
+
     def submit_ioc_order(
         self,
         asset: int,

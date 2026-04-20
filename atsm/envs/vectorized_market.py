@@ -1150,46 +1150,55 @@ class VectorizedMarketEnv:
         portfolio_value = self.cash + (self.positions * mid_prices).sum(dim=-1)
         min_trade_value = portfolio_value * MIN_TRADE_FRACTION
 
-        for i in range(self.num_assets):
-            target_value = weights[:, i] * portfolio_value
-            current_value = self.positions[:, i] * mid_prices[:, i]
-            delta = target_value - current_value
+        # Per-asset student order computation is fully vectorized over
+        # the asset dim; all tensors carry shape (B, num_assets). Only
+        # the submit itself currently loops inside the orderbook helper
+        # (submit_limit_orders_multi_asset); future Phase A rewrite
+        # replaces that inner loop with a single gather-based kernel.
+        target_value = weights[:, : self.num_assets] * portfolio_value.unsqueeze(1)
+        current_value = self.positions * mid_prices
+        delta = target_value - current_value  # (B, A)
 
-            # Masks stay on-GPU; no .any() branch guards here.
-            mid_positive = mid_prices[:, i] > 0
-            trade_mask = (torch.abs(delta) >= min_trade_value) & mid_positive
-            trade_mask_f = trade_mask.float()
+        mid_positive = mid_prices > 0  # (B, A)
+        trade_mask = (torch.abs(delta) >= min_trade_value.unsqueeze(1)) & mid_positive
+        quantity = torch.abs(delta) / mid_prices.clamp(min=1e-12)
+        buy_mask_f = (trade_mask & (delta > 0)).float()
+        sell_mask_f = (trade_mask & (delta < 0)).float()
 
-            quantity = torch.abs(delta) / mid_prices[:, i].clamp(min=1e-12)
-            buy_mask_f = (trade_mask & (delta > 0)).float()
-            sell_mask_f = (trade_mask & (delta < 0)).float()
+        asset_idx_tensor = torch.arange(
+            self.num_assets, dtype=torch.long, device=self.device,
+        )
 
-            # BUY — always dispatched. Non-buying envs contribute 0 qty.
-            buy_price = mid_prices[:, i] + self.tick_size
-            filled_buy, vwap_buy, fee_buy = self.order_book.submit_limit_order(
-                asset=i,
+        # BUY — price = mid + tick, qty masked so non-buying envs no-op.
+        buy_price = mid_prices + self.tick_size
+        filled_buy, vwap_buy, fee_buy = (
+            self.order_book.submit_limit_orders_multi_asset(
+                asset_indices=asset_idx_tensor,
                 agent_idx=self._student_idx,
                 side=BID,
                 price=buy_price,
                 qty=quantity * buy_mask_f,
                 fee_rate=self.fee_rate,
             )
-            self.positions[:, i] += filled_buy
-            self.cash -= vwap_buy * filled_buy + fee_buy
+        )
+        self.positions = self.positions + filled_buy
+        self.cash = self.cash - (vwap_buy * filled_buy + fee_buy).sum(dim=-1)
 
-            # SELL — always dispatched. Clamp to owned shares (no shorting).
-            sell_price = mid_prices[:, i] - self.tick_size
-            sell_qty = torch.min(quantity, self.positions[:, i].clamp(min=0))
-            filled_sell, vwap_sell, fee_sell = self.order_book.submit_limit_order(
-                asset=i,
+        # SELL — clamp quantity to owned shares (no shorting).
+        sell_price = mid_prices - self.tick_size
+        sell_qty = torch.min(quantity, self.positions.clamp(min=0))
+        filled_sell, vwap_sell, fee_sell = (
+            self.order_book.submit_limit_orders_multi_asset(
+                asset_indices=asset_idx_tensor,
                 agent_idx=self._student_idx,
                 side=ASK,
                 price=sell_price,
                 qty=sell_qty * sell_mask_f,
                 fee_rate=self.fee_rate,
             )
-            self.positions[:, i] -= filled_sell
-            self.cash += vwap_sell * filled_sell - fee_sell
+        )
+        self.positions = self.positions - filled_sell
+        self.cash = self.cash + (vwap_sell * filled_sell - fee_sell).sum(dim=-1)
 
     # ------------------------------------------------------------------
     # Reward
