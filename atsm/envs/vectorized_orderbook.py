@@ -697,12 +697,19 @@ class VectorizedOrderBook:
         num_assets_in = asset_indices.shape[0]
         opp_side = ASK if side == BID else BID
 
-        # Uniformity check across batch for every requested asset.
-        # self.offsets: (batch_size, num_assets).
-        offs_per_asset = self.offsets.index_select(1, asset_indices)  # (B, A)
-        first_row = offs_per_asset[0:1]
-        uniform = torch.equal(offs_per_asset, first_row.expand_as(offs_per_asset))
-        if not uniform:
+        # Uniformity fast-path: refresh_uniform_cache (called once per
+        # env.step in vectorized_market) pre-computes per-asset uniform
+        # flags and offsets. Reuse them so this function adds zero new
+        # GPU→CPU syncs. Cache miss or any non-uniform asset falls back
+        # to the per-asset loop. ``_uniform_cache`` layout:
+        #   {asset_int: (uniform_bool, offset_int)} — Python scalars,
+        #   populated on-host by refresh_uniform_cache.
+        asset_indices_list = asset_indices.tolist()
+        uniform_flags = [
+            self._uniform_cache.get(a, (False, 0)) for a in asset_indices_list
+        ]
+        all_uniform = all(f[0] for f in uniform_flags)
+        if not all_uniform:
             # Slow fallback: per-asset loop (each call has its own per-env
             # slow path handling). Rare — only fires immediately after a
             # re-center that divergently shifted offsets.
@@ -725,8 +732,13 @@ class VectorizedOrderBook:
                 fee[:, a_out] = fe
             return filled, vwap, fee
 
-        # Fast path: uniform offsets per asset across batch.
-        o_vec = first_row.squeeze(0).long()  # (A,)
+        # Fast path: uniform offsets per asset across batch. o_vec pulled
+        # from _uniform_cache on host side (already int Python scalars),
+        # then lifted to device once per call — zero extra GPU→CPU syncs.
+        o_vec = torch.tensor(
+            [f[1] for f in uniform_flags],
+            device=self.device, dtype=torch.long,
+        )  # (A,)
         B = self.batch_size
         A = num_assets_in
         W = USABLE_LEVELS
@@ -795,28 +807,33 @@ class VectorizedOrderBook:
         mult_full = torch.ones(B, A, TOTAL_LEVELS, device=self.device)
         mult_full.scatter_(2, gather_idx, 1.0 - ratio)
 
-        # Apply pro-rata multiplier to every agent's opp-side resting at
-        # these assets. Select-copy-write to avoid non-contiguous slice
-        # assignment; write_back into self.agent_resting via index_copy.
-        ar_sub = self.agent_resting.index_select(2, asset_indices).clone()
-        # ar_sub: (B, num_agents, A, 2, L). Multiply opp_side slice.
-        ar_sub[:, :, :, opp_side, :] = (
-            ar_sub[:, :, :, opp_side, :] * mult_full.unsqueeze(1)
+        # Apply pro-rata multiplier to every agent's opp-side resting
+        # using vectorized index_copy_ — one kernel instead of A per-asset
+        # writes. ar_update holds the new opp_side rows for the selected
+        # assets; rest of the 5D tensor stays untouched.
+        ar_opp_old = self.agent_resting[:, :, :, opp_side, :].index_select(
+            2, asset_indices,
+        )  # (B, N, A, L)
+        ar_opp_new = ar_opp_old * mult_full.unsqueeze(1)  # (B, N, A, L)
+        # index_copy_ on dim 2 writes ar_opp_new back into full asset dim.
+        self.agent_resting[:, :, :, opp_side, :].index_copy_(
+            2, asset_indices, ar_opp_new,
         )
-        # Write back each asset column.
-        for a_out, a_idx in enumerate(asset_indices.tolist()):
-            self.agent_resting[:, :, a_idx, :, :] = ar_sub[:, :, a_out, :, :]
 
-        # Subtract filled from opp-side levels, clamp to avoid negatives.
-        levels_opp_new = levels_opp.clone()
-        # Scatter-subtract per_level_fill back onto window slots of L-wide row.
+        # Subtract filled from opp-side levels. Scatter per_level_fill
+        # back onto the L-wide window, then index_copy_ to write all
+        # assets at once.
         pf_full = torch.zeros(B, A, TOTAL_LEVELS, device=self.device)
         pf_full.scatter_(2, gather_idx, per_level_fill)
-        levels_opp_new = (levels_opp_new - pf_full).clamp(min=0)
-        for a_out, a_idx in enumerate(asset_indices.tolist()):
-            self.levels[:, a_idx, opp_side, :] = levels_opp_new[:, a_out, :]
+        levels_opp_new = (levels_opp - pf_full).clamp(min=0)
+        self.levels[:, :, opp_side, :].index_copy_(
+            1, asset_indices, levels_opp_new,
+        )
 
-        # Rest unfilled remainder on same-side at one level.
+        # Rest unfilled remainder on same-side at one level per (env,
+        # asset). Build (B, A, TOTAL_LEVELS) sparse delta via scatter_add
+        # on window dim, then index_add_ onto self.levels and
+        # self.agent_resting for all assets at once.
         rest_mask_f = (remaining_qty > 1e-12).float()  # (B, A)
         if side == BID:
             rest_level = (
@@ -832,19 +849,26 @@ class VectorizedOrderBook:
                 ).long() - 1
                 + o_vec.view(1, A)
             )
-        rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)
+        rest_level = rest_level.clamp(0, TOTAL_LEVELS - 1)  # (B, A)
         rest_qty = remaining_qty * rest_mask_f  # (B, A)
 
-        # scatter_add_ onto levels same-side and agent_resting.
-        rest_idx = rest_level.unsqueeze(-1)  # (B, A, 1)
-        rest_src = rest_qty.unsqueeze(-1)  # (B, A, 1)
-        for a_out, a_idx in enumerate(asset_indices.tolist()):
-            self.levels[:, a_idx, side, :].scatter_add_(
-                1, rest_idx[:, a_out, :], rest_src[:, a_out, :],
-            )
-            self.agent_resting[:, agent_idx, a_idx, side, :].scatter_add_(
-                1, rest_idx[:, a_out, :], rest_src[:, a_out, :],
-            )
+        # Build (B, A, L) delta via scatter_add_ on level dim, then
+        # index_add_ into self.levels[:, :, side, :] across asset dim.
+        rest_delta = torch.zeros(B, A, TOTAL_LEVELS, device=self.device)
+        rest_delta.scatter_add_(
+            2, rest_level.unsqueeze(-1), rest_qty.unsqueeze(-1),
+        )
+        self.levels[:, :, side, :].index_add_(1, asset_indices, rest_delta)
+        # agent_resting: add at [:, agent_idx, asset_indices, side, :].
+        # Use advanced indexing to grab the (B, A, L) slice for this
+        # single agent, add rest_delta, then index_copy back.
+        ar_side_agent = self.agent_resting[:, agent_idx, :, side, :]  # (B, num_assets, L)
+        ar_side_agent_sub = ar_side_agent.index_select(
+            1, asset_indices,
+        )  # (B, A, L)
+        ar_side_agent.index_copy_(
+            1, asset_indices, ar_side_agent_sub + rest_delta,
+        )
 
         return total_filled, vwap_out, fee_out
 
