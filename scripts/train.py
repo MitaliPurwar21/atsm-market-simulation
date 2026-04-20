@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -141,21 +143,33 @@ def main() -> None:
     else:
         logger.info("No teacher — fixed market config")
 
-    # Resume from checkpoint if specified
+    # Resume from checkpoint if specified. Raw-load so optimizer state
+    # reaches the PPOAgent's own optimizer inside train_outer_loop (the
+    # previous resume path dropped Adam moments into a throwaway optimizer).
+    start_iteration = 0
+    initial_state: dict[str, Any] | None = None
+    resumed_wandb_id: str | None = None
     if args.resume:
-        from atsm.training.checkpointing import load_checkpoint
         logger.info("Resuming from checkpoint: %s", args.resume)
-        # Create a temporary optimizer for loading state
-        student_optimizer = torch.optim.Adam(student_network.parameters(), lr=config.ppo.lr)
-        teacher_optimizer = (
-            torch.optim.Adam(teacher_network.parameters(), lr=config.teacher.lr)
-            if teacher_network else None
-        )
-        ckpt_data = load_checkpoint(
-            args.resume, student_network, student_optimizer,
-            teacher_network, teacher_optimizer, device,
-        )
-        logger.info("Resumed from iteration %d", ckpt_data["iteration"])
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        student_network.load_state_dict(ckpt["student_state_dict"])
+        if teacher_network is not None and "teacher_state_dict" in ckpt:
+            teacher_network.load_state_dict(ckpt["teacher_state_dict"])
+        if "numpy_rng_state" in ckpt:
+            np.random.set_state(ckpt["numpy_rng_state"])
+        if "torch_rng_state" in ckpt:
+            torch.random.set_rng_state(ckpt["torch_rng_state"])
+        if torch.cuda.is_available() and "cuda_rng_state" in ckpt:
+            torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
+        extra = ckpt.get("extra_state", {}) or {}
+        start_iteration = int(extra.get("next_iteration", ckpt.get("iteration", 0)))
+        resumed_wandb_id = extra.get("wandb_run_id")
+        initial_state = {
+            **extra,
+            "student_optimizer_state_dict": ckpt.get("student_optimizer_state_dict"),
+            "teacher_optimizer_state_dict": ckpt.get("teacher_optimizer_state_dict"),
+        }
+        logger.info("Resumed at iteration %d", start_iteration)
 
     # Imitation pre-training (behavioral cloning)
     if config.student.imitation_pretrain:
@@ -199,6 +213,8 @@ def main() -> None:
                 entity=config.wandb_entity or None,
                 name=config.name,
                 tags=config.tags,
+                id=resumed_wandb_id,
+                resume="allow" if resumed_wandb_id else None,
                 config={
                     "seed": config.seed,
                     "market": vars(config.market) if hasattr(config.market, '__dict__') else str(config.market),
@@ -235,6 +251,54 @@ def main() -> None:
             len(trained_zoo_networks), args.zoo_checkpoints,
         )
 
+    # Wall-clock budget for SLURM chaining. Set via env so the sbatch
+    # wrapper owns the policy; None → no limit (local dev).
+    wall_env = os.environ.get("ATSM_WALL_LIMIT_SEC")
+    wall_limit_sec = float(wall_env) if wall_env else None
+    save_every_n = int(os.environ.get("ATSM_SAVE_EVERY_N", "50"))
+    sentinel_path = ckpt_dir / "TRAINING_INCOMPLETE"
+
+    # Snapshot both networks' optimizer state from the PPOAgents owned
+    # inside train_outer_loop. We don't have handles here, so the callback
+    # receives the live optimizer state dicts and the composed training
+    # state bundle; it writes a single checkpoint_<iter>.pt via the same
+    # save_checkpoint helper used for final.pt.
+    from atsm.training.checkpointing import save_checkpoint
+
+    def _save_callback(next_iter: int, state_bundle: dict[str, Any]) -> None:
+        ckpt_path = ckpt_dir / f"checkpoint_{next_iter:06d}.pt"
+        extra: dict[str, Any] = dict(state_bundle)
+        if _wandb is not None and getattr(_wandb, "run", None) is not None:
+            extra["wandb_run_id"] = _wandb.run.id
+        # Resume reads student/teacher optimizer_state_dict at the top
+        # level (matching save_checkpoint's layout). Load the live
+        # PPOAgent Adam state into proxy optimizers whose param_groups
+        # match the networks — save_checkpoint will then serialize it
+        # at the expected top-level key.
+        student_opt_state = extra.pop("__student_optimizer_state__", None)
+        teacher_opt_state = extra.pop("__teacher_optimizer_state__", None)
+        s_opt = torch.optim.Adam(student_network.parameters(), lr=config.ppo.lr)
+        if student_opt_state is not None:
+            s_opt.load_state_dict(student_opt_state)
+        t_opt = None
+        if teacher_network is not None and teacher_opt_state is not None:
+            t_opt = torch.optim.Adam(teacher_network.parameters(), lr=config.teacher.lr)
+            t_opt.load_state_dict(teacher_opt_state)
+        save_checkpoint(
+            path=ckpt_path,
+            iteration=next_iter,
+            student_network=student_network,
+            student_optimizer=s_opt,
+            teacher_network=teacher_network,
+            teacher_optimizer=t_opt,
+            history=extra.get("history", {}),
+            config=config,
+            extra_state=extra,
+        )
+        # Mark chain-incomplete. Only final.pt clears it.
+        sentinel_path.write_text(str(next_iter))
+        logger.info("Chained checkpoint written: %s", ckpt_path)
+
     # Train
     start = time.time()
     history = train_outer_loop(
@@ -252,15 +316,22 @@ def main() -> None:
         use_gpu_env=args.gpu_env,
         gpu_batch_size=args.gpu_batch_size,
         log_callback=_log_callback,
+        start_iteration=start_iteration,
+        initial_state=initial_state,
+        wall_limit_sec=wall_limit_sec,
+        save_every_n_iters=save_every_n,
+        save_callback=_save_callback,
     )
     elapsed = time.time() - start
 
+    completed = bool(history.get("_completed", False))
+    last_iter = int(history.get("_last_iteration", 0))
     final_sharpe = float(
         np.mean(history["student_sharpe"][-100:]) if history["student_sharpe"] else 0.0
     )
     logger.info(
-        "Training complete in %.1f hours. Final Sharpe (last 100): %.3f",
-        elapsed / 3600, final_sharpe,
+        "Training segment done in %.1f min | completed=%s | last_iter=%d | sharpe=%.3f",
+        elapsed / 60, completed, last_iter, final_sharpe,
     )
 
     # Log final summary to W&B
@@ -268,23 +339,45 @@ def main() -> None:
         _wandb.log({
             "final_sharpe": final_sharpe,
             "training_hours": elapsed / 3600,
-            "total_iterations": config.training.outer_iterations,
+            "last_iteration": last_iter,
+            "segment_completed": completed,
         })
-        _wandb.finish()
+        if completed:
+            _wandb.finish()
 
-    # Save final checkpoint with full state
-    from atsm.training.checkpointing import save_checkpoint
-    student_optimizer = torch.optim.Adam(student_network.parameters(), lr=config.ppo.lr)
-    save_checkpoint(
-        path=ckpt_dir / "final.pt",
-        iteration=config.training.outer_iterations,
-        student_network=student_network,
-        student_optimizer=student_optimizer,
-        teacher_network=teacher_network,
-        history=history,
-        config=config,
-    )
-    logger.info("Saved final checkpoint to %s", ckpt_dir / "final.pt")
+    if completed:
+        dummy = torch.optim.Adam(student_network.parameters(), lr=config.ppo.lr)
+        save_checkpoint(
+            path=ckpt_dir / "final.pt",
+            iteration=config.training.outer_iterations,
+            student_network=student_network,
+            student_optimizer=dummy,
+            teacher_network=teacher_network,
+            history={k: v for k, v in history.items() if not k.startswith("_")},
+            config=config,
+        )
+        if sentinel_path.exists():
+            sentinel_path.unlink()
+        logger.info("Saved final checkpoint to %s", ckpt_dir / "final.pt")
+    else:
+        # H2 fix: refuse to resubmit if no forward progress. Without
+        # this guard, a wall-limit-below-one-iter config would loop
+        # forever consuming chain budget while every segment restarts
+        # from the same start_iteration.
+        if last_iter <= start_iteration:
+            logger.error(
+                "Segment made no forward progress (start=%d, last=%d). "
+                "Not writing sentinel — chain halts. Investigate logs/"
+                "util_*.log and wall_limit_sec vs single-iter duration.",
+                start_iteration, last_iter,
+            )
+            sys.exit(2)
+        if not sentinel_path.exists():
+            sentinel_path.write_text(str(last_iter))
+        logger.info(
+            "Segment exited early at iter %d — sentinel %s written",
+            last_iter, sentinel_path,
+        )
 
 
 if __name__ == "__main__":

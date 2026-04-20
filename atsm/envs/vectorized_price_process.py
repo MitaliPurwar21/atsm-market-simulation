@@ -211,6 +211,21 @@ class VectorizedPriceProcess:
             num_assets, device=self.device, dtype=torch.float32,
         )
 
+        # Per-regime Cholesky factor cache. BEAR/CRISIS regime-modified
+        # correlation matrices are deterministically non-PSD by design
+        # (1.2x off-diagonal for BEAR, 0.9 floor for CRISIS), which forced
+        # the O(n^3) iterative Higham projection inside _safe_cholesky to
+        # run every time any env transitioned regimes. On batch=512 that
+        # meant several Higham iterations per step — job 6473809 spent its
+        # full 1h50m walltime in this loop with zero outer iterations
+        # completed. Pre-computing once and indexing on step is ~10000x
+        # cheaper.
+        self._regime_cholesky_cache = torch.zeros(
+            3, num_assets, num_assets,
+            device=self.device, dtype=torch.float32,
+        )
+        self._precompute_regime_cholesky()
+
         self.step_count: int = 0
 
     # ------------------------------------------------------------------
@@ -266,6 +281,10 @@ class VectorizedPriceProcess:
         self._shocks = list(shocks) if shocks else []
         if seed is not None:
             self._gen.manual_seed(seed)
+
+        # base_corr changed above — cached regime Cholesky factors are
+        # now stale and must be rebuilt before the next step().
+        self._precompute_regime_cholesky()
 
     # ------------------------------------------------------------------
     # Reset
@@ -372,16 +391,32 @@ class VectorizedPriceProcess:
                     dtype=torch.float32,
                 )
 
-    def _update_cholesky_all(self) -> None:
-        """Recompute Cholesky factors for all envs based on current regimes."""
-        # Group envs by regime to avoid redundant Cholesky computations
+    def _precompute_regime_cholesky(self) -> None:
+        """Fill _regime_cholesky_cache with Cholesky factors for all 3 regimes.
+
+        Invoked once at __init__ and again from reconfigure() when
+        base_corr changes. Each regime's correlation matrix is a pure
+        function of base_corr + the fixed multiplier/floor tables, so
+        three Cholesky calls here replace the 3 * (calls-per-step)
+        Cholesky calls the old _update_cholesky_all path performed.
+        Expensive Higham projection (BEAR/CRISIS are non-PSD by design)
+        runs at most three times per reconfigure instead of per step.
+        """
         for regime_idx in range(3):
-            mask = self.regimes == regime_idx
-            if not mask.any():
-                continue
             corr = self._apply_regime_correlation(regime_idx)
             chol = self._safe_cholesky(corr)
-            self.cholesky[mask] = chol.unsqueeze(0)
+            self._regime_cholesky_cache[regime_idx].copy_(chol)
+
+    def _update_cholesky_all(self) -> None:
+        """Gather per-env Cholesky factors from the regime cache.
+
+        Old implementation called Cholesky+Higham inside the hot step()
+        path whenever any env transitioned regimes. Job 6473809 spent
+        its full 1h50m walltime in that loop and completed zero outer
+        iterations. Fancy-indexing the (3, A, A) cache by a (B,) regime
+        tensor returns a (B, A, A) view with identical semantics.
+        """
+        self.cholesky.copy_(self._regime_cholesky_cache[self.regimes])
 
     # ------------------------------------------------------------------
     # Shock handling

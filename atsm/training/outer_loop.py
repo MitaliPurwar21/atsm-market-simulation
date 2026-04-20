@@ -18,6 +18,7 @@ Source: PLAN Part 8, lines 716-729; Part 6, lines 635-641
 from __future__ import annotations
 
 import logging
+import time
 from collections import OrderedDict
 from typing import Any, Callable
 
@@ -63,12 +64,22 @@ logger = logging.getLogger(__name__)
 # produces a fairly wide range of ``num_agents`` values; profiling on a
 # short run showed ~10 unique values after ~200 iterations.
 #
-# Cap=5 trades a ~50% miss rate (rebuild ~200-500ms) for a ~11 GB peak
-# memory reduction vs cap=16. Prior runs killed at ~2.5 hr with allocator
-# fragmentation stalls when cache filled with 10+ distinct ``num_agents``
-# entries; shrinking the cache eliminates that OOM-like stall without
-# touching training correctness (envs reconfigure on hit, rebuild on miss).
-_GPU_ENV_CACHE_CAPACITY: int = 5
+# Cap=12: sized to cover observed teacher curriculum (~8-10 distinct
+# ``num_agents`` values over 30 min of training per job 6421336 logs),
+# preventing the thrash-evict-rebuild loop that grew per-iter wall time
+# from 1.1 min to 4.7 min between iters 20 and 40.
+#
+# Prior history:
+#   cap=16 → OOM-like allocator fragmentation stalls at ~2.5 hr (job 5973800)
+#   cap=5  → constant miss rate, per-iter time degradation (job 6421336)
+#   cap=12 → middle ground; expandable_segments (set via
+#            PYTORCH_CUDA_ALLOC_CONF in sbatch) limits fragmentation impact
+#
+# Memory cost: each cached env ~1.5-2 GB → 12 entries ≈ 18-24 GB on
+# batch_size=512. L40S has 44 GB allocatable, leaves ~20 GB headroom for
+# student network, transformer activations, price process, and PPO
+# rollout buffers. If VRAM becomes tight, drop to 10.
+_GPU_ENV_CACHE_CAPACITY: int = 12
 
 
 def _get_or_build_gpu_env(
@@ -163,7 +174,12 @@ def train_outer_loop(
     use_gpu_env: bool = False,
     gpu_batch_size: int = 2048,
     log_callback: Callable[[dict], None] | None = None,
-) -> dict[str, list[float]]:
+    start_iteration: int = 0,
+    initial_state: dict[str, Any] | None = None,
+    wall_limit_sec: float | None = None,
+    save_every_n_iters: int | None = None,
+    save_callback: Callable[[int, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """Run the teacher-student co-training outer loop.
 
     Args:
@@ -211,6 +227,18 @@ def train_outer_loop(
         if teacher_network is not None
         else None
     )
+
+    # Restore Adam optimizer moments owned by the PPOAgents. The existing
+    # resume code path in scripts/train.py loaded state into a throwaway
+    # Adam — the real optimizer lives inside PPOAgent and must be restored
+    # here or momentum/variance estimates silently reset across the chain.
+    if initial_state is not None:
+        _s_opt = initial_state.get("student_optimizer_state_dict")
+        if _s_opt is not None:
+            student_agent.optimizer.load_state_dict(_s_opt)
+        _t_opt = initial_state.get("teacher_optimizer_state_dict")
+        if _t_opt is not None and teacher_agent is not None:
+            teacher_agent.optimizer.load_state_dict(_t_opt)
 
     # Reward calculators — use config values if provided, else constants.py defaults
     teacher_reward_kwargs: dict[str, Any] = {}
@@ -273,7 +301,116 @@ def train_outer_loop(
     # Only used when use_gpu_env is True; CPU path allocates per-iter as before.
     gpu_env_cache: "OrderedDict[int, VectorizedMarketEnv]" = OrderedDict()
 
-    for iteration in range(outer_iterations):
+    # Restore bit-exact training state from checkpoint when chaining. All
+    # mutable loop state (history deques, warmup flag, blend ratio, regime
+    # trackers, teacher reward normalizer, teacher rollout buffer, mutated
+    # teacher entropy_coeff) must come back verbatim or the post-resume
+    # trajectory diverges from the unbroken run.
+    if initial_state is not None:
+        warmup_complete = bool(initial_state.get("warmup_complete", warmup_complete))
+        blend_ratio = float(initial_state.get("blend_ratio", blend_ratio))
+        student_sharpe_history = list(initial_state.get("student_sharpe_history", []))
+        student_sortino_history = list(initial_state.get("student_sortino_history", []))
+        student_drawdown_history = list(initial_state.get("student_drawdown_history", []))
+        student_winrate_history = list(initial_state.get("student_winrate_history", []))
+        student_return_history = list(initial_state.get("student_return_history", []))
+        student_volatility_history = list(initial_state.get("student_volatility_history", []))
+        config_vector_history = list(initial_state.get("config_vector_history", []))
+        _saved_regime = initial_state.get("regime_sharpes")
+        if isinstance(_saved_regime, dict):
+            regime_sharpes = {int(k): list(v) for k, v in _saved_regime.items()}
+        _saved_agent = initial_state.get("agent_type_sharpes")
+        if isinstance(_saved_agent, dict):
+            agent_type_sharpes = {int(k): list(v) for k, v in _saved_agent.items()}
+        _saved_history = initial_state.get("history")
+        if isinstance(_saved_history, dict):
+            for k in history:
+                if k in _saved_history:
+                    history[k] = list(_saved_history[k])
+        _saved_calc = initial_state.get("teacher_reward_calc")
+        if _saved_calc is not None:
+            teacher_reward_calc = _saved_calc
+        _saved_buf = initial_state.get("teacher_buffer")
+        if _saved_buf is not None and teacher_buffer is not None:
+            teacher_buffer = _saved_buf
+        _saved_entropy = initial_state.get("teacher_entropy_coeff")
+        if _saved_entropy is not None:
+            teacher_ppo_config.entropy_coeff = float(_saved_entropy)
+
+    wall_start = time.time()
+    # Absolute deadline passed into the inner env-step loop so it can
+    # break out mid-episode if a single iteration would run past the
+    # SLURM walltime. End-of-iter check alone is insufficient: one
+    # slow iteration + no intra-iter bailout = SIGKILL, no checkpoint.
+    wall_deadline = (
+        wall_start + wall_limit_sec if wall_limit_sec is not None else None
+    )
+    # Per-iteration wall budget tracker. Pre-iter check uses max observed
+    # iter duration (× safety factor) to decide whether starting the next
+    # iteration would finish before deadline. Covers H1: PPO update phase
+    # runs AFTER mid-episode env-step break, so end-of-iter wall check
+    # alone can still let SIGKILL land during PPO.
+    iter_durations: list[float] = []
+    _PRE_ITER_SAFETY = 1.3
+
+    if wall_limit_sec is not None and not use_gpu_env:
+        logger.warning(
+            "wall_limit_sec=%s set but use_gpu_env=False — CPU env-step "
+            "path has no intra-iter wall check; SIGKILL risk if single "
+            "iter > budget",
+            wall_limit_sec,
+        )
+
+    def _snapshot_state(it: int) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "warmup_complete": warmup_complete,
+            "blend_ratio": blend_ratio,
+            "student_sharpe_history": list(student_sharpe_history),
+            "student_sortino_history": list(student_sortino_history),
+            "student_drawdown_history": list(student_drawdown_history),
+            "student_winrate_history": list(student_winrate_history),
+            "student_return_history": list(student_return_history),
+            "student_volatility_history": list(student_volatility_history),
+            "config_vector_history": list(config_vector_history),
+            "regime_sharpes": {k: list(v) for k, v in regime_sharpes.items()},
+            "agent_type_sharpes": {k: list(v) for k, v in agent_type_sharpes.items()},
+            "history": {k: list(v) for k, v in history.items()},
+            "teacher_reward_calc": teacher_reward_calc,
+            "teacher_buffer": teacher_buffer,
+            "teacher_entropy_coeff": teacher_ppo_config.entropy_coeff,
+            "next_iteration": it + 1,
+            # PPOAgent-owned Adam state — caller threads these to
+            # save_checkpoint so resume restores momentum/variance.
+            "__student_optimizer_state__": student_agent.optimizer.state_dict(),
+        }
+        if teacher_agent is not None:
+            snap["__teacher_optimizer_state__"] = teacher_agent.optimizer.state_dict()
+        return snap
+
+    early_exit = False
+    last_completed = start_iteration - 1
+
+    for iteration in range(start_iteration, outer_iterations):
+        # Pre-iter wall-budget check (H1 fix). Budget = max observed iter
+        # duration × safety factor. Refuse to start an iter that cannot
+        # finish + save before deadline. Skip on iter 0 (no history yet).
+        if wall_deadline is not None and iter_durations:
+            est_iter_cost = max(iter_durations) * _PRE_ITER_SAFETY
+            if time.time() + est_iter_cost >= wall_deadline:
+                logger.info(
+                    "Pre-iter wall check: est=%.1fs next-iter + now >= "
+                    "deadline at iter %d — exiting early to save",
+                    est_iter_cost, iteration,
+                )
+                early_exit = True
+                if save_callback is not None and last_completed >= start_iteration:
+                    try:
+                        save_callback(last_completed + 1, _snapshot_state(last_completed))
+                    except Exception as e:  # noqa: BLE001
+                        logger.error("pre-iter wall-exit save_callback failed: %s", e)
+                break
+
+        _iter_start = time.time()
         training_progress = iteration / max(outer_iterations, 1)
 
         # --- Step 1: Build teacher observation (all 200 dims) ---
@@ -397,6 +534,7 @@ def train_outer_loop(
                 ppo_config=student_ppo_config,
                 device=device,
                 student_config=student_config,
+                wall_deadline=wall_deadline,
             )
         else:
             env = MultiAssetMarketEnv(
@@ -559,6 +697,48 @@ def train_outer_loop(
                 warmup_complete,
             )
 
+        # Periodic checkpoint. Skip iter 0 so resume doesn't immediately
+        # re-save the restored state. last_completed advances only on
+        # save success (M4 fix) — if save raises, caller sees prior
+        # iteration as the durable frontier.
+        _save_ok = True
+        if (
+            save_callback is not None
+            and save_every_n_iters is not None
+            and save_every_n_iters > 0
+            and (iteration + 1 - start_iteration) % save_every_n_iters == 0
+        ):
+            try:
+                save_callback(iteration + 1, _snapshot_state(iteration))
+            except Exception as e:  # noqa: BLE001
+                _save_ok = False
+                logger.warning("periodic save_callback failed at iter %d: %s",
+                               iteration + 1, e)
+        if _save_ok:
+            last_completed = iteration
+        # Record iter duration for pre-iter wall-budget estimator (H1).
+        iter_durations.append(time.time() - _iter_start)
+        if len(iter_durations) > 20:
+            iter_durations.pop(0)
+
+        # Wall-clock budget exceeded — save clean-boundary checkpoint and
+        # exit so the SLURM chain can requeue before NYU's <50%-util
+        # kill-check fires at 2h.
+        if wall_limit_sec is not None and (time.time() - wall_start) >= wall_limit_sec:
+            logger.info(
+                "Wall limit %.0fs reached at iter %d — saving and exiting early",
+                wall_limit_sec, iteration + 1,
+            )
+            if save_callback is not None:
+                try:
+                    save_callback(iteration + 1, _snapshot_state(iteration))
+                except Exception as e:  # noqa: BLE001
+                    logger.error("wall-exit save_callback failed: %s", e)
+            early_exit = True
+            break
+
+    history["_completed"] = not early_exit and (last_completed + 1 >= outer_iterations)
+    history["_last_iteration"] = last_completed + 1
     return history
 
 
@@ -879,6 +1059,7 @@ def _run_student_episode_gpu(
     ppo_config: PPOConfig,
     device: torch.device,
     student_config: StudentConfig | None = None,
+    wall_deadline: float | None = None,
 ) -> dict[str, float]:
     """Run student episodes on GPU via VectorizedMarketEnv.
 
@@ -971,6 +1152,23 @@ def _run_student_episode_gpu(
         done = terminated | truncated
         if done.all():
             break
+
+        # Wall-clock exit INSIDE the env-step loop. SLURM TIMEOUT fires
+        # SIGKILL on the whole process group once --time hits, so the
+        # outer-loop's end-of-iter wall-check never runs if a single
+        # iteration is longer than the budget (see job 6473809: zero
+        # outer iters completed in 1h50m). Checking every 20 steps caps
+        # overhead at ~50 ns / step from one time.time() call, while
+        # leaving enough grace for the PPO update + checkpoint flush
+        # after we break out.
+        if wall_deadline is not None and (step % 20 == 19):
+            if time.time() >= wall_deadline:
+                logger.info(
+                    "Wall deadline reached mid-episode at step %d — "
+                    "breaking early to save checkpoint",
+                    step + 1,
+                )
+                break
 
     # --- GAE computation on GPU ---
     with torch.no_grad():

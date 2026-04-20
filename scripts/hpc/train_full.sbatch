@@ -4,10 +4,15 @@
 #SBATCH --partition=l40s_public
 #SBATCH --output=logs/train_%j.out
 #SBATCH --error=logs/train_%j.err
-#SBATCH --time=7-00:00:00
+#SBATCH --time=01:50:00
 #SBATCH --gres=gpu:l40s:1
 #SBATCH --mem=46GB
 #SBATCH --cpus-per-task=8
+# Short walltime + dependency chain. NYU kills jobs whose mean GPU util
+# falls below 50% over a 2h window. Each segment runs ≤1h50m, flushes a
+# full-state checkpoint, and submits the next link via --dependency.
+# Training resumes bit-exact across segments (Adam moments, all RNG
+# streams, teacher reward normalizer, mutated entropy_coeff).
 
 # ATSM: Full-scale training on NYU Torch HPC — SINGLE GPU JOB
 # GPU utilization >50% throughout:
@@ -36,6 +41,19 @@ mkdir -p $TMPDIR $XDG_CACHE_HOME
 # classic fragmentation. expandable_segments lets the allocator grow
 # segments instead of failing on near-full memory.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+# Wall-clock budget handed to the training loop. 6000s = 1h40m, leaving
+# ~10m within the 1h50m SLURM walltime for the final checkpoint flush
+# and dependency resubmission. Tune together with --time above.
+export ATSM_WALL_LIMIT_SEC="${ATSM_WALL_LIMIT_SEC:-6000}"
+# Periodic checkpoint cadence in outer iterations. Guards against mid-
+# segment crashes (OOM, node failure) by keeping a recent snapshot even
+# if the wall-exit path never fires.
+export ATSM_SAVE_EVERY_N="${ATSM_SAVE_EVERY_N:-50}"
+# Defensive chain-depth cap. Stops runaway resubmission if something
+# goes wrong and final.pt never lands.
+export ATSM_CHAIN_DEPTH="${ATSM_CHAIN_DEPTH:-0}"
+export ATSM_CHAIN_MAX="${ATSM_CHAIN_MAX:-200}"
 
 eval "$(conda shell.bash hook)"
 conda activate /scratch/ig2671/conda_envs/atsm
@@ -138,9 +156,41 @@ python scripts/train.py \
     --log-level INFO \
     $RESUME_ARG
 
-if [ $? -eq 0 ]; then
-    echo "Training completed successfully at: $(date)"
-else
-    echo "Training failed at: $(date)"
+TRAIN_STATUS=$?
+echo "Training segment exit status: $TRAIN_STATUS at $(date)"
+
+# Chain-resubmit decision. Three terminal states:
+#   (1) final.pt present → training fully complete, stop
+#   (2) TRAINING_INCOMPLETE sentinel present AND exit 0 → clean wall-exit,
+#       checkpoint flushed, resubmit next link
+#   (3) non-zero exit → hard crash, do NOT blindly resubmit; let operator
+#       inspect logs
+SENTINEL="${CKPT_DIR}/TRAINING_INCOMPLETE"
+FINAL="${CKPT_DIR}/final.pt"
+
+if [ -f "$FINAL" ]; then
+    echo "final.pt present — training complete, chain terminates."
+    exit 0
+fi
+
+if [ "$TRAIN_STATUS" -ne 0 ]; then
+    echo "Segment crashed (exit $TRAIN_STATUS). Not resubmitting — inspect logs."
+    exit "$TRAIN_STATUS"
+fi
+
+if [ ! -f "$SENTINEL" ]; then
+    echo "No sentinel and no final.pt — unexpected clean exit. Not resubmitting."
     exit 1
 fi
+
+NEXT_DEPTH=$((ATSM_CHAIN_DEPTH + 1))
+if [ "$NEXT_DEPTH" -gt "$ATSM_CHAIN_MAX" ]; then
+    echo "Chain depth $NEXT_DEPTH exceeds ATSM_CHAIN_MAX=$ATSM_CHAIN_MAX — stopping."
+    exit 1
+fi
+
+echo "Resubmitting chain link $NEXT_DEPTH via --dependency=afterany:$SLURM_JOB_ID"
+sbatch \
+    --dependency=afterany:"$SLURM_JOB_ID" \
+    --export=ALL,ATSM_CHAIN_DEPTH="$NEXT_DEPTH",ATSM_CHAIN_MAX="$ATSM_CHAIN_MAX",ATSM_WALL_LIMIT_SEC="$ATSM_WALL_LIMIT_SEC",ATSM_SAVE_EVERY_N="$ATSM_SAVE_EVERY_N" \
+    "$0"

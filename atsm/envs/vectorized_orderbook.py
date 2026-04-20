@@ -776,6 +776,24 @@ class VectorizedOrderBook:
         self.levels.clamp_(min=0)  # prevent negative from float rounding
         self.agent_resting[:, agent_idx, :, :, :] = 0
 
+    def cancel_agents_orders(self, agent_indices: torch.Tensor) -> None:
+        """Batched cancel — removes resting orders for ALL listed agents.
+
+        Semantically equivalent to a Python loop calling cancel_agent_orders
+        for each index, but fuses into two kernel launches (sum-reduce over
+        agent slice, then zero-fill) instead of 2 * N. Cancels are
+        commutative: each agent writes to a disjoint slot in agent_resting,
+        so batching preserves per-step invariants.
+
+        Args:
+            agent_indices: 1-D long tensor of agent indices to cancel.
+        """
+        # (B, K, A, 2, L) slice then reduce to (B, A, 2, L) contribution.
+        contribution = self.agent_resting[:, agent_indices, :, :, :].sum(dim=1)
+        self.levels -= contribution
+        self.levels.clamp_(min=0)
+        self.agent_resting[:, agent_indices, :, :, :] = 0
+
     # ------------------------------------------------------------------
     # Re-centering
     # ------------------------------------------------------------------

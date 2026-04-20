@@ -142,9 +142,21 @@ class VectorizedMarketEnv:
         self._manip_state: ManipulatorState | None = None
         self._manip_count: int = 0
         self._manip_agent_indices: list[int] = []
-        # Cached manipulator action slices, populated once per env-step.
-        # Keyed by instance_idx in [0, _manip_count).
-        self._manip_action_cache: dict[int, dict[str, torch.Tensor]] = {}
+        # Per-type global agent indices for batched precompute. Populated
+        # in _setup_agent_params. Maps agent_type → list[agent_idx], one
+        # entry per instance of that type in construction order.
+        self._type_agent_indices: dict[AgentType, list[int]] = {}
+        self._type_cfgs: dict[AgentType, AgentConfig] = {}
+        # Unified batched-action cache for all precomputed rule-based
+        # types (MM, Momentum, MR, Institutional, Manipulator). Keyed by
+        # (agent_type, instance_idx). Cleared + repopulated at the top
+        # of every _compute_all_agent_actions call. Entries are tensor
+        # VIEWS into parent output tensors from the precompute kernels —
+        # callers MUST NOT mutate them in-place (e.g. `action["size"] *= x`)
+        # because siblings in the same parent tensor would be corrupted.
+        self._batched_action_cache: dict[
+            tuple[AgentType, int], dict[str, torch.Tensor]
+        ] = {}
 
         # Precompute EMA weights for momentum agents
         self._fast_ema_weights: torch.Tensor | None = None
@@ -152,6 +164,15 @@ class VectorizedMarketEnv:
 
         # Agent parameters (extracted from configs)
         self._setup_agent_params()
+
+        # Static index tensor reused every step for batched cancel. Covers
+        # every agent (zoo + student) so step() collapses N per-agent
+        # cancel kernel launches into one. Placed here so ``reconfigure``'s
+        # downstream agent-count path (see _ensure_cached_index_buffers)
+        # can resize it when num_agents changes.
+        self._all_agent_indices = torch.arange(
+            self._num_agents, dtype=torch.long, device=self.device,
+        )
 
         # --- Per-env state tensors ---
         # Zoo agent state
@@ -279,7 +300,9 @@ class VectorizedMarketEnv:
         self._manip_agent_indices = []
         self._manip_state = None
         self._manip_count = 0
-        self._manip_action_cache = {}
+        self._type_agent_indices = {}
+        self._type_cfgs = {}
+        self._batched_action_cache = {}
         self._fast_ema_weights = None
         self._slow_ema_weights = None
         # Clear institutional state; _init_institutional_state inside
@@ -313,14 +336,39 @@ class VectorizedMarketEnv:
         self.reset()
 
     def _setup_agent_params(self) -> None:
-        """Extract agent parameters from configs and precompute constants."""
+        """Extract agent parameters from configs and precompute constants.
+
+        Also populates ``self._type_agent_indices`` and ``self._type_cfgs``
+        so batched precompute helpers can locate per-instance inventory
+        slices without rewalking ``agent_configs`` every env-step.
+        """
         agent_idx = 0
         for cfg in self.agent_configs:
+            # Record per-type agent indices for later batched dispatch.
+            # One entry per instance in construction order; matches the
+            # (count, batch_size) layout used by precompute helpers.
+            self._type_agent_indices.setdefault(cfg.agent_type, []).extend(
+                range(agent_idx, agent_idx + cfg.count)
+            )
+            # Guard against multiple AgentConfig entries for the same
+            # type. Precompute helpers use a single cfg per type for
+            # params — silently keeping only the last one would swap
+            # every instance's behaviour. Current callers always produce
+            # one cfg per type; this assert is a tripwire for that.
+            if cfg.agent_type in self._type_cfgs:
+                raise ValueError(
+                    f"Multiple AgentConfig entries for {cfg.agent_type.value}. "
+                    "Merge into one AgentConfig with count=sum, or extend "
+                    "_type_cfgs to dict[AgentType, list[AgentConfig]] and "
+                    "update precompute helpers.",
+                )
+            self._type_cfgs[cfg.agent_type] = cfg
+
             if cfg.agent_type == AgentType.MANIPULATOR:
                 params = cfg.params if cfg.params is not None else type(cfg.params)()
-                for _ in range(cfg.count):
-                    self._manip_agent_indices.append(agent_idx)
-                    agent_idx += 1
+                self._manip_agent_indices.extend(
+                    range(agent_idx, agent_idx + cfg.count)
+                )
                 self._manip_count = cfg.count
                 # Single batched state machine. N = batch_size * count. step()
                 # is called ONCE per env-step, not once per instance, so the
@@ -334,6 +382,7 @@ class VectorizedMarketEnv:
                     base_spoof_multiplier=getattr(params, 'base_spoof_multiplier', 10.0),
                     aggressiveness=cfg.aggressiveness,
                 )
+                agent_idx += cfg.count
             elif cfg.agent_type == AgentType.MOMENTUM:
                 fast_span = getattr(cfg.params, 'fast_ema_span', 10) if cfg.params else 10
                 slow_span = getattr(cfg.params, 'slow_ema_span', 50) if cfg.params else 50
@@ -370,7 +419,7 @@ class VectorizedMarketEnv:
         self.inventories.zero_()
         if self._manip_state is not None:
             self._manip_state.reset()
-        self._manip_action_cache.clear()
+        self._batched_action_cache.clear()
 
         # Reset histories
         self.price_history[:] = initial_prices.unsqueeze(-1).expand(-1, -1, 50)
@@ -557,8 +606,18 @@ class VectorizedMarketEnv:
 
         # Stateful agents with a single batched state machine must have
         # .step() invoked EXACTLY ONCE per env-step, regardless of how
-        # many instances the caller iterates. Populate caches upfront.
+        # many instances the caller iterates. Stateless rule-based types
+        # (MM/Momentum/MR/Institutional) are also pre-batched here — one
+        # compute kernel per type instead of one per instance, which
+        # collapses ~150 small kernels per env-step down to ~10. Noise
+        # is intentionally NOT batched: its per-call torch.rand/randint
+        # consumption order is preserved by per-instance dispatch.
+        self._batched_action_cache.clear()
         self._precompute_manipulator_actions()
+        self._precompute_mm_actions()
+        self._precompute_momentum_actions()
+        self._precompute_mr_actions()
+        self._precompute_institutional_actions()
 
         for cfg in self.agent_configs:
             for i in range(cfg.count):
@@ -590,16 +649,20 @@ class VectorizedMarketEnv:
 
     def _precompute_manipulator_actions(self) -> None:
         """Advance the single batched manipulator state machine once per
-        env-step and populate the per-instance action cache.
+        env-step and populate _batched_action_cache with per-instance
+        views under key (AgentType.MANIPULATOR, instance_idx).
 
         The state has N = batch_size * count. We build a concatenated mid
         tensor of shape (N,) by stacking per-asset mid views, call step()
         exactly once, then slice the (N,)-shaped outputs into count
-        per-instance (batch_size,)-shaped views keyed by instance_idx.
+        per-instance (batch_size,)-shaped views.
 
         Instances use round-robin assets: instance i → asset (i % num_assets).
+
+        NOTE: cache is cleared globally at the top of _compute_all_agent_actions,
+        not here, so that ALL batched precompute helpers share the same
+        clear-then-populate lifecycle.
         """
-        self._manip_action_cache.clear()
         if self._manip_state is None or self._manip_count == 0:
             return
 
@@ -625,7 +688,7 @@ class VectorizedMarketEnv:
         # copy, so cache lookup is O(1) and memory-efficient.
         for i in range(count):
             start, end = i * batch, (i + 1) * batch
-            self._manip_action_cache[i] = {
+            self._batched_action_cache[(AgentType.MANIPULATOR, i)] = {
                 "type": "single",
                 "side": side[start:end],
                 "price": price[start:end],
@@ -633,6 +696,235 @@ class VectorizedMarketEnv:
                 "has_order": has_order[start:end],
                 "cancel_spoofs": cancel_spoofs[start:end],
                 "is_market_order": is_market[start:end],
+            }
+
+    # ------------------------------------------------------------------
+    # Batched precompute for stateless rule-based types.
+    #
+    # These methods collapse per-instance compute calls into one batched
+    # kernel per agent-type per env-step. Input shape contract:
+    #   mid_stacked:         (count, batch)  → flattened (count*batch,)
+    #   price_hist_stacked:  (count, batch, 50)
+    #   inv_stacked:         (count, batch)
+    # The underlying compute_*_rule_based functions operate element-wise
+    # on the leading N dim so they accept flattened (count*batch,) inputs
+    # without modification. Output is reshaped back to (count, batch, *)
+    # and sliced per-instance into _batched_action_cache.
+    # ------------------------------------------------------------------
+
+    def _gather_per_instance_inputs(
+        self, agent_type: AgentType,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+        """Stack per-instance (mid, price_history, inventory) for one type.
+
+        Returns flat tensors of shape (count*batch,) / (count*batch, 50)
+        in instance-major layout (instance 0's full batch, then instance 1,
+        ...). Returns None if the type is absent, RL-enabled, or count==0.
+        """
+        if agent_type in self.trained_zoo_networks:
+            return None
+        indices = self._type_agent_indices.get(agent_type)
+        if not indices:
+            return None
+        count = len(indices)
+        batch = self.batch_size
+
+        mids = []
+        price_hists = []
+        invs = []
+        for i, agent_idx in enumerate(indices):
+            asset = i % self.num_assets
+            mids.append(self.order_book.get_mid_price(asset))
+            price_hists.append(self.price_history[:, asset, :])
+            invs.append(self.inventories[:, agent_idx, asset])
+        mid_flat = torch.stack(mids, dim=0).reshape(-1)
+        ph_flat = torch.stack(price_hists, dim=0).reshape(count * batch, -1)
+        inv_flat = torch.stack(invs, dim=0).reshape(-1)
+        return mid_flat, ph_flat, inv_flat, count
+
+    def _precompute_mm_actions(self) -> None:
+        """Batched Avellaneda-Stoikov compute for all MM instances."""
+        gathered = self._gather_per_instance_inputs(AgentType.MARKET_MAKER)
+        if gathered is None:
+            return
+        mid_flat, ph_flat, inv_flat, count = gathered
+        batch = self.batch_size
+        cfg = self._type_cfgs[AgentType.MARKET_MAKER]
+        params = cfg.params
+
+        bid, ask, bid_qty, ask_qty, bid_mask, ask_mask = compute_mm_rule_based(
+            mid_flat, ph_flat, inv_flat,
+            step=self.step_count,
+            episode_length=self.episode_length,
+            base_gamma=getattr(params, 'base_gamma', 0.1),
+            aggressiveness=cfg.aggressiveness,
+            kappa=getattr(params, 'kappa', 1.5),
+            max_inventory=getattr(params, 'max_inventory', 100.0),
+            tick_size=self.tick_size,
+        )
+        # Pre-build shared zero is_market_order buffer (no RNG, no state —
+        # same for every MM instance). Reused as a view; downstream code
+        # MUST NOT mutate in-place (see note in _compute_all_agent_actions).
+        is_market_zeros = torch.zeros(
+            count * batch, device=self.device, dtype=torch.bool,
+        )
+        # Match the fallback-path semantics at line ~970 where has_order =
+        # bid_mask | ask_mask. The reader in _submit_agent_orders uses
+        # bid_mask/ask_mask directly for the mm_dual branch, but
+        # downstream callers (logging, obs building) may inspect has_order
+        # and expect it to reflect whether ANY side is active.
+        has_order_flat = bid_mask | ask_mask
+        for i in range(count):
+            start, end = i * batch, (i + 1) * batch
+            self._batched_action_cache[(AgentType.MARKET_MAKER, i)] = {
+                "type": "mm_dual",
+                "bid_price": bid[start:end],
+                "ask_price": ask[start:end],
+                "bid_size": bid_qty[start:end],
+                "ask_size": ask_qty[start:end],
+                "bid_mask": bid_mask[start:end],
+                "ask_mask": ask_mask[start:end],
+                "has_order": has_order_flat[start:end],
+                "is_market_order": is_market_zeros[start:end],
+            }
+
+    def _precompute_momentum_actions(self) -> None:
+        """Batched EMA-crossover compute for all momentum instances."""
+        gathered = self._gather_per_instance_inputs(AgentType.MOMENTUM)
+        if gathered is None or self._fast_ema_weights is None:
+            return
+        mid_flat, ph_flat, inv_flat, count = gathered
+        batch = self.batch_size
+        cfg = self._type_cfgs[AgentType.MOMENTUM]
+        params = cfg.params
+
+        side, price, size, has_order = compute_momentum_rule_based(
+            mid_flat, ph_flat, inv_flat,
+            fast_weights=self._fast_ema_weights,
+            slow_weights=self._slow_ema_weights,
+            base_threshold=getattr(params, 'base_threshold', 0.01),
+            aggressiveness=cfg.aggressiveness,
+            max_position=getattr(params, 'max_position', 200.0),
+            tick_size=self.tick_size,
+        )
+        is_market_flat = torch.zeros(
+            count * batch, device=self.device, dtype=torch.bool,
+        )
+        for i in range(count):
+            start, end = i * batch, (i + 1) * batch
+            self._batched_action_cache[(AgentType.MOMENTUM, i)] = {
+                "type": "single",
+                "side": side[start:end],
+                "price": price[start:end],
+                "size": size[start:end],
+                "has_order": has_order[start:end],
+                "is_market_order": is_market_flat[start:end],
+            }
+
+    def _precompute_mr_actions(self) -> None:
+        """Batched Z-score mean-reversion compute for all MR instances."""
+        gathered = self._gather_per_instance_inputs(AgentType.MEAN_REVERSION)
+        if gathered is None:
+            return
+        mid_flat, ph_flat, inv_flat, count = gathered
+        batch = self.batch_size
+        cfg = self._type_cfgs[AgentType.MEAN_REVERSION]
+        params = cfg.params
+
+        side, price, size, has_order = compute_mr_rule_based(
+            mid_flat, ph_flat, inv_flat,
+            base_z_threshold=getattr(params, 'base_z_threshold', 1.5),
+            aggressiveness=cfg.aggressiveness,
+            max_position=getattr(params, 'max_position', 200.0),
+            tick_size=self.tick_size,
+        )
+        is_market_flat = torch.zeros(
+            count * batch, device=self.device, dtype=torch.bool,
+        )
+        for i in range(count):
+            start, end = i * batch, (i + 1) * batch
+            self._batched_action_cache[(AgentType.MEAN_REVERSION, i)] = {
+                "type": "single",
+                "side": side[start:end],
+                "price": price[start:end],
+                "size": size[start:end],
+                "has_order": has_order[start:end],
+                "is_market_order": is_market_flat[start:end],
+            }
+
+    def _precompute_institutional_actions(self) -> None:
+        """Batched TWAP + vol-adaptive compute for all institutional instances.
+
+        Unlike the other stateless types, institutional reads per-instance
+        state from ``_inst_remaining_target`` (shape (batch, n_inst)) and
+        ``_inst_vol_history`` (shape (batch, n_inst, 20)). We permute +
+        reshape those to (count*batch,) and (count*batch, 20) layouts so
+        the compute fn sees the standard flattened inputs.
+        """
+        if AgentType.INSTITUTIONAL in self.trained_zoo_networks:
+            return
+        indices = self._type_agent_indices.get(AgentType.INSTITUTIONAL)
+        if not indices or self._inst_remaining_target is None:
+            return
+        count = len(indices)
+        batch = self.batch_size
+        cfg = self._type_cfgs[AgentType.INSTITUTIONAL]
+        params = cfg.params
+
+        # Invariant: _inst_remaining_target.shape[1] == count. Enforced
+        # by _init_institutional_state which sizes it to sum(cfg.count).
+        # Assert here so a future refactor that desyncs these fails
+        # loud instead of silently truncating or expanding data.
+        assert self._inst_remaining_target.shape[1] == count, (
+            f"_inst_remaining_target has n_inst="
+            f"{self._inst_remaining_target.shape[1]} but "
+            f"_type_agent_indices[INSTITUTIONAL] has count={count}. "
+            "Check _init_institutional_state / _setup_agent_params sync."
+        )
+        # remaining_target: stored as (batch, n_inst). Transpose to
+        # (n_inst, batch) then flatten → (count*batch,) instance-major.
+        remaining_flat = (
+            self._inst_remaining_target[:, :count]
+            .transpose(0, 1).contiguous().reshape(-1)
+        )
+        # vol_history: (batch, n_inst, 20) → (n_inst, batch, 20) → (count*batch, 20)
+        if self._inst_vol_history is not None:
+            vol_hist_flat = (
+                self._inst_vol_history[:, :count, :]
+                .permute(1, 0, 2).contiguous().reshape(count * batch, 20)
+            )
+        else:
+            vol_hist_flat = torch.zeros(count * batch, 20, device=self.device)
+
+        # mid: stacked per-instance by round-robin asset assignment.
+        mids = [
+            self.order_book.get_mid_price(i % self.num_assets)
+            for i in range(count)
+        ]
+        mid_flat = torch.stack(mids, dim=0).reshape(-1)
+
+        side, price, size, has_order = compute_institutional_actions(
+            mid_flat,
+            remaining_flat,
+            step=self.step_count,
+            episode_length=self.episode_length,
+            vol_history=vol_hist_flat,
+            volatility_adaptive=getattr(params, 'volatility_adaptive', True),
+            volatility_threshold=getattr(params, 'volatility_threshold', 2.0),
+            tick_size=self.tick_size,
+        )
+        is_market_flat = torch.zeros(
+            count * batch, device=self.device, dtype=torch.bool,
+        )
+        for i in range(count):
+            start, end = i * batch, (i + 1) * batch
+            self._batched_action_cache[(AgentType.INSTITUTIONAL, i)] = {
+                "type": "single",
+                "side": side[start:end],
+                "price": price[start:end],
+                "size": size[start:end],
+                "has_order": has_order[start:end],
+                "is_market_order": is_market_flat[start:end],
             }
 
     def _compute_rl_action(
@@ -691,60 +983,11 @@ class VectorizedMarketEnv:
         (manipulator state machine, institutional remaining-target slot).
         Stateless agents (MM, momentum, MR, noise) ignore it.
         """
-        if agent_type == AgentType.MARKET_MAKER:
-            params = cfg.params
-            bid, ask, bid_qty, ask_qty, bid_mask, ask_mask = compute_mm_rule_based(
-                mid, price_history, inventory,
-                step=self.step_count,
-                episode_length=self.episode_length,
-                base_gamma=getattr(params, 'base_gamma', 0.1),
-                aggressiveness=cfg.aggressiveness,
-                kappa=getattr(params, 'kappa', 1.5),
-                max_inventory=getattr(params, 'max_inventory', 100.0),
-                tick_size=self.tick_size,
-            )
-            return {
-                "type": "mm_dual",
-                "bid_price": bid, "ask_price": ask,
-                "bid_size": bid_qty, "ask_size": ask_qty,
-                "has_order": bid_mask | ask_mask,
-                "bid_mask": bid_mask, "ask_mask": ask_mask,
-                "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-            }
-
-        elif agent_type == AgentType.MOMENTUM:
-            params = cfg.params
-            side, price, size, has_order = compute_momentum_rule_based(
-                mid, price_history, inventory,
-                fast_weights=self._fast_ema_weights,
-                slow_weights=self._slow_ema_weights,
-                base_threshold=getattr(params, 'base_threshold', 0.01),
-                aggressiveness=cfg.aggressiveness,
-                max_position=getattr(params, 'max_position', 200.0),
-                tick_size=self.tick_size,
-            )
-            return {
-                "type": "single", "side": side, "price": price,
-                "size": size, "has_order": has_order,
-                "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-            }
-
-        elif agent_type == AgentType.MEAN_REVERSION:
-            params = cfg.params
-            side, price, size, has_order = compute_mr_rule_based(
-                mid, price_history, inventory,
-                base_z_threshold=getattr(params, 'base_z_threshold', 1.5),
-                aggressiveness=cfg.aggressiveness,
-                max_position=getattr(params, 'max_position', 200.0),
-                tick_size=self.tick_size,
-            )
-            return {
-                "type": "single", "side": side, "price": price,
-                "size": size, "has_order": has_order,
-                "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-            }
-
-        elif agent_type == AgentType.NOISE:
+        # Noise stays per-instance. compute_noise_actions consumes RNG
+        # via torch.rand/randint/randn; serial per-instance calls match
+        # the pre-refactor draw order exactly, which preserves the
+        # single-seed reproducibility the project cares about.
+        if agent_type == AgentType.NOISE:
             side, price, size, has_order, cancel_flag = compute_noise_actions(
                 mid, aggressiveness=cfg.aggressiveness,
                 tick_size=self.tick_size, gen=self._gen, device=self.device,
@@ -753,53 +996,32 @@ class VectorizedMarketEnv:
                 "type": "single", "side": side, "price": price,
                 "size": size, "has_order": has_order,
                 "cancel_flag": cancel_flag,
-                "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
+                "is_market_order": torch.zeros(
+                    self.batch_size, device=self.device, dtype=torch.bool,
+                ),
             }
 
-        elif agent_type == AgentType.INSTITUTIONAL:
-            # Per-instance index into _inst_remaining_target / _inst_vol_history
-            # (shape (batch_size, n_inst[, 20])). Earlier code hardcoded
-            # inst_idx=0 — at cfg.count>1 every institutional instance read
-            # slot 0 and behaved identically (silent duplication, no crash).
-            inst_idx = instance_idx
-            if self._inst_remaining_target is not None:
-                remaining = self._inst_remaining_target[:, inst_idx]
-            else:
-                remaining = torch.zeros(self.batch_size, device=self.device)
-            vol_hist = self._inst_vol_history if self._inst_vol_history is not None else torch.zeros(
-                self.batch_size, 1, 20, device=self.device,
-            )
-            params = cfg.params
-            side, price, size, has_order = compute_institutional_actions(
-                mid, remaining, step=self.step_count,
-                episode_length=self.episode_length,
-                vol_history=vol_hist[:, inst_idx:inst_idx+1, :].squeeze(1) if vol_hist.dim() == 3 else vol_hist,
-                volatility_adaptive=getattr(params, 'volatility_adaptive', True),
-                volatility_threshold=getattr(params, 'volatility_threshold', 2.0),
-                tick_size=self.tick_size,
-            )
-            return {
-                "type": "single", "side": side, "price": price,
-                "size": size, "has_order": has_order,
-                "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-            }
+        # All other rule-based types (MM, Momentum, MR, Institutional,
+        # Manipulator) are precomputed in batch at the top of
+        # _compute_all_agent_actions. RL-enabled types are dispatched
+        # to _compute_rl_action by the caller and never reach this
+        # function. Therefore any cache miss here is a programming
+        # error, not a legitimate fallback case — raise so the defect
+        # surfaces immediately in tests or logs rather than silently
+        # corrupting the simulation with zero-order defaults.
+        cached = self._batched_action_cache.get((agent_type, instance_idx))
+        if cached is not None:
+            return cached
 
-        elif agent_type == AgentType.MANIPULATOR:
-            # Read pre-sliced action from cache populated by
-            # _precompute_manipulator_actions at start of env-step.
-            cached = self._manip_action_cache.get(instance_idx)
-            if cached is not None:
-                return cached
-
-        # Fallback: no order
-        return {
-            "type": "single",
-            "side": torch.zeros(self.batch_size, device=self.device, dtype=torch.long),
-            "price": torch.zeros(self.batch_size, device=self.device),
-            "size": torch.zeros(self.batch_size, device=self.device),
-            "has_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-            "is_market_order": torch.zeros(self.batch_size, device=self.device, dtype=torch.bool),
-        }
+        raise RuntimeError(
+            f"Batched action cache miss for "
+            f"({agent_type.value}, instance_idx={instance_idx}). "
+            f"cache_keys={sorted((k[0].value, k[1]) for k in self._batched_action_cache.keys())}. "
+            "Check the corresponding _precompute_* method was invoked "
+            "at the top of _compute_all_agent_actions and did not "
+            "early-return. RL-enabled types must route through "
+            "_compute_rl_action, not this function.",
+        )
 
     # ------------------------------------------------------------------
     # Order submission
