@@ -42,14 +42,21 @@ mkdir -p $TMPDIR $XDG_CACHE_HOME
 # segments instead of failing on near-full memory.
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# Wall-clock budget handed to the training loop. 6000s = 1h40m, leaving
-# ~10m within the 1h50m SLURM walltime for the final checkpoint flush
-# and dependency resubmission. Tune together with --time above.
-export ATSM_WALL_LIMIT_SEC="${ATSM_WALL_LIMIT_SEC:-6000}"
-# Periodic checkpoint cadence in outer iterations. Guards against mid-
-# segment crashes (OOM, node failure) by keeping a recent snapshot even
-# if the wall-exit path never fires.
-export ATSM_SAVE_EVERY_N="${ATSM_SAVE_EVERY_N:-50}"
+# Wall-clock budget handed to the training loop. 4800s = 80m. Job
+# 6738341 proved 6000s was too generous: BC pretraining consumes ~28m
+# BEFORE train_outer_loop runs, so wall_start begins ~30m into the
+# SLURM slot. With 100m budget SLURM walltime (110m) kills 20m before
+# our wall-check would fire — no clean exit, no checkpoint, no chain
+# resubmit. 4800s leaves:
+#   28m BC + 80m outer + 2m save = 110m total, matches SLURM --time.
+# On link 2+ BC skips (see scripts/train.py guard), so full 80m+ is
+# actually spent in outer loop. Tune down further if BC stays this long.
+export ATSM_WALL_LIMIT_SEC="${ATSM_WALL_LIMIT_SEC:-4800}"
+# Periodic checkpoint cadence in outer iterations. 10 chosen empirically
+# from job 6738341: reached iter 30 in 80 minutes, so iter 10 lands
+# within ~25 minutes. Previous default (50) never triggered before the
+# SLURM kill, leaving the chain with nothing to resume from.
+export ATSM_SAVE_EVERY_N="${ATSM_SAVE_EVERY_N:-10}"
 # Defensive chain-depth cap. Stops runaway resubmission if something
 # goes wrong and final.pt never lands.
 export ATSM_CHAIN_DEPTH="${ATSM_CHAIN_DEPTH:-0}"

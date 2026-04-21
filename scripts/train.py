@@ -38,6 +38,14 @@ logger = logging.getLogger(__name__)
 
 def main() -> None:
     """Parse args and run training."""
+    # Anchor wall-clock at process entry, BEFORE argparse / config load /
+    # BC pretraining. Job 6738341 proved that anchoring inside
+    # train_outer_loop is wrong: BC ate ~28m of the 1h50m SLURM slot,
+    # leaving wall-check useless because SLURM kills fire before the
+    # train_outer_loop-relative deadline is even close. Passing this
+    # as wall_start keeps ATSM_WALL_LIMIT_SEC honest against the full
+    # process lifetime.
+    process_start = time.time()
     parser = argparse.ArgumentParser(description="Train ATSM teacher-student system")
     parser.add_argument(
         "--config", type=str, required=True,
@@ -171,8 +179,16 @@ def main() -> None:
         }
         logger.info("Resumed at iteration %d", start_iteration)
 
-    # Imitation pre-training (behavioral cloning)
-    if config.student.imitation_pretrain:
+    # Imitation pre-training (behavioral cloning). Skipped on resume:
+    # 1. Correctness — BC overwrites checkpoint's trained student
+    #    weights with a fresh fit on expert data, discarding every
+    #    outer-loop iter of prior learning. Bit-exact chain resume
+    #    requires trained weights to persist untouched.
+    # 2. Budget — job 6738341 showed BC consumes ~28 minutes of the
+    #    1h50m SLURM walltime. Re-running on each chain link means
+    #    the 80m wall_limit budget never covers enough outer iters to
+    #    reach the periodic checkpoint cadence, breaking the chain.
+    if config.student.imitation_pretrain and not args.resume:
         from atsm.training.imitation import collect_expert_data, train_behavioral_cloning
         from atsm.envs.market_env import MultiAssetMarketEnv
 
@@ -319,6 +335,7 @@ def main() -> None:
         start_iteration=start_iteration,
         initial_state=initial_state,
         wall_limit_sec=wall_limit_sec,
+        wall_start=process_start,
         save_every_n_iters=save_every_n,
         save_callback=_save_callback,
     )

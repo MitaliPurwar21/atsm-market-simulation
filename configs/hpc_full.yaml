@@ -142,7 +142,7 @@ ppo:
 
 training:
   total_student_steps: 75000000      # 30K iters × 2500 steps
-  outer_iterations: 30000            # teacher fully converges
+  outer_iterations: 1000             # smoke-run to validate chain + early sharpe convergence
   zoo_training_steps: 5000000
   zoo_max_steps: 6000000
   zoo_eval_interval: 200000

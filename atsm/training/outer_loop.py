@@ -177,6 +177,7 @@ def train_outer_loop(
     start_iteration: int = 0,
     initial_state: dict[str, Any] | None = None,
     wall_limit_sec: float | None = None,
+    wall_start: float | None = None,
     save_every_n_iters: int | None = None,
     save_callback: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -337,7 +338,12 @@ def train_outer_loop(
         if _saved_entropy is not None:
             teacher_ppo_config.entropy_coeff = float(_saved_entropy)
 
-    wall_start = time.time()
+    # Caller-provided wall_start (e.g., process entry in scripts/train.py)
+    # is preferred so BC pretraining and other pre-loop setup costs
+    # count against the SLURM walltime budget. Fall back to local time
+    # if caller didn't thread it through — matches legacy behaviour.
+    if wall_start is None:
+        wall_start = time.time()
     # Absolute deadline passed into the inner env-step loop so it can
     # break out mid-episode if a single iteration would run past the
     # SLURM walltime. End-of-iter check alone is insufficient: one
