@@ -165,10 +165,37 @@ def main() -> None:
             teacher_network.load_state_dict(ckpt["teacher_state_dict"])
         if "numpy_rng_state" in ckpt:
             np.random.set_state(ckpt["numpy_rng_state"])
+        # torch.random.set_rng_state requires a CPU uint8 (ByteTensor).
+        # torch.save/torch.load with map_location=cuda can surface the
+        # state as a non-byte or non-CPU tensor depending on PyTorch
+        # version (job 6830745 crashed here with TypeError). Normalize
+        # explicitly so chain resume never trips on this edge.
         if "torch_rng_state" in ckpt:
-            torch.random.set_rng_state(ckpt["torch_rng_state"])
+            rng_state = ckpt["torch_rng_state"]
+            if isinstance(rng_state, torch.Tensor):
+                rng_state = rng_state.cpu().to(torch.uint8)
+            try:
+                torch.random.set_rng_state(rng_state)
+            except (TypeError, RuntimeError) as e:
+                logger.warning(
+                    "torch RNG restore failed (%s) — reseeding from config", e,
+                )
+                torch.manual_seed(config.seed)
         if torch.cuda.is_available() and "cuda_rng_state" in ckpt:
-            torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
+            try:
+                cuda_state = ckpt["cuda_rng_state"]
+                # Same coercion for per-device CUDA states (list of tensors).
+                if isinstance(cuda_state, list):
+                    cuda_state = [
+                        s.cpu().to(torch.uint8) if isinstance(s, torch.Tensor) else s
+                        for s in cuda_state
+                    ]
+                torch.cuda.set_rng_state_all(cuda_state)
+            except (TypeError, RuntimeError) as e:
+                logger.warning(
+                    "cuda RNG restore failed (%s) — reseeding from config", e,
+                )
+                torch.cuda.manual_seed_all(config.seed)
         extra = ckpt.get("extra_state", {}) or {}
         start_iteration = int(extra.get("next_iteration", ckpt.get("iteration", 0)))
         resumed_wandb_id = extra.get("wandb_run_id")
