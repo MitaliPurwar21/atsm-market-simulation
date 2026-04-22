@@ -181,6 +181,7 @@ def train_outer_loop(
     wall_start: float | None = None,
     save_every_n_iters: int | None = None,
     save_callback: Callable[[int, dict[str, Any]], None] | None = None,
+    use_fixed_config: bool = False,
 ) -> dict[str, Any]:
     """Run the teacher-student co-training outer loop.
 
@@ -516,6 +517,13 @@ def train_outer_loop(
                     blend_ratio,
                 )
                 blend_ratio = min(blend_ratio + BLEND_INCREMENT, 1.0)
+        elif use_fixed_config:
+            # No teacher — always use base config (true ablation)
+            market_config = base_config
+            agent_configs = easy_agents
+            config_vector = np.zeros(27, dtype=np.float64)
+            teacher_discrete = np.zeros(8, dtype=np.int64)
+            teacher_continuous = np.zeros(19, dtype=np.float64)
         else:
             # Random teacher (baseline)
             rng = np.random.default_rng(seed + iteration)

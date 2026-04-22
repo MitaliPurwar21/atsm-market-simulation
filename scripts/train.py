@@ -358,6 +358,7 @@ def main() -> None:
         trained_zoo_networks=trained_zoo_networks,
         use_gpu_env=args.gpu_env,
         gpu_batch_size=args.gpu_batch_size,
+        use_fixed_config=(config.teacher.type == TeacherType.NONE),
         log_callback=_log_callback,
         start_iteration=start_iteration,
         initial_state=initial_state,
