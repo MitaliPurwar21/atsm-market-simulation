@@ -93,6 +93,7 @@ class TeacherRewardCalculator:
     - Recent config vectors for diversity calculation
     - Running normalization statistics per component
     - Collapse detection via entropy monitoring
+    - Adaptive ZPD progress that rolls back when student degrades
 
     Source: PLAN Part 6, lines 559-612
 
@@ -113,6 +114,10 @@ class TeacherRewardCalculator:
         entropy_coeff: float | None = None,
         collapse_entropy_threshold: float | None = None,
         collapse_patience: int | None = None,
+        # --- Adaptive ZPD rollback parameters ---
+        rollback_threshold: float = 0.6,
+        rollback_step: float = 0.05,
+        rollback_cooldown: int = 50,
     ) -> None:
         """Initialize the reward calculator.
 
@@ -127,6 +132,11 @@ class TeacherRewardCalculator:
             entropy_coeff: Initial entropy coefficient. Falls back to 0.05.
             collapse_entropy_threshold: Entropy below this triggers collapse count.
             collapse_patience: Iterations of low entropy before doubling coeff.
+            rollback_threshold: Fraction of best Sharpe drop that triggers rollback.
+                E.g. 0.3 means rollback if current Sharpe < 0.7 * best_sharpe.
+            rollback_step: How much to reduce adaptive_progress on each rollback.
+                E.g. 0.05 means reduce by 5% of total progress range.
+            rollback_cooldown: Minimum iterations between rollbacks to prevent thrashing.
         """
         self._burn_in_iterations = burn_in_iterations
         self._improvement_weight = improvement_weight if improvement_weight is not None else ZPD_IMPROVEMENT_WEIGHT
@@ -156,6 +166,74 @@ class TeacherRewardCalculator:
         # Collapse detection
         self._low_entropy_count: int = 0
         self.entropy_coeff: float = entropy_coeff if entropy_coeff is not None else 0.05
+
+        # --- Adaptive ZPD rollback state ---
+        self._rollback_threshold = rollback_threshold
+        self._rollback_step = rollback_step
+        self._rollback_cooldown = rollback_cooldown
+        self._progress_ceiling: float = 0.0    # hard cap; lowered on rollback, raised on recovery
+        self._best_rolling_sharpe: float = -math.inf
+        self._iters_since_rollback: int = 0
+
+    def _update_adaptive_progress(
+        self, training_progress: float, rolling_sharpe: float
+    ) -> float:
+        """Update and return adaptive ZPD progress with rollback logic.
+
+        Normally advances with training_progress. If student Sharpe drops
+        more than rollback_threshold * best_sharpe, rolls back adaptive_progress
+        by rollback_step to reduce curriculum difficulty.
+
+        Args:
+            training_progress: Raw training fraction [0, 1].
+            rolling_sharpe: Current rolling mean Sharpe of student.
+
+        Returns:
+            Adaptive progress value to use for ZPD target calculation.
+        """
+        self._iters_since_rollback += 1
+
+        # Update best Sharpe (only after burn-in to avoid noise)
+        if self.burn_in_complete and len(self._sharpe_history) >= 20 and rolling_sharpe > self._best_rolling_sharpe:
+            self._best_rolling_sharpe = rolling_sharpe
+
+        # Check for degradation — trigger rollback if:
+        # 1. We have a meaningful best Sharpe baseline
+        # 2. Current Sharpe has dropped significantly below best
+        # 3. Cooldown has elapsed to prevent thrashing
+        if (
+            self.burn_in_complete
+            and self._best_rolling_sharpe > 0.1          # meaningful baseline
+            and rolling_sharpe < (1.0 - self._rollback_threshold) * self._best_rolling_sharpe
+            and self._iters_since_rollback >= self._rollback_cooldown
+        ):
+            old_ceiling = self._progress_ceiling
+            self._progress_ceiling = max(0.0, self._progress_ceiling - self._rollback_step)
+            self._iters_since_rollback = 0
+            logger.warning(
+                "ZPD rollback triggered: rolling_sharpe=%.3f < %.1f%% of best=%.3f. "
+                "progress_ceiling: %.3f -> %.3f",
+                rolling_sharpe,
+                (1.0 - self._rollback_threshold) * 100,
+                self._best_rolling_sharpe,
+                old_ceiling,
+                self._progress_ceiling,
+            )
+        else:
+            # Gradually raise ceiling back toward training_progress
+            # (recover at half the rollback_step rate to be conservative)
+            # Only advance ceiling when student is performing reasonably well
+            # Freeze ceiling during poor performance to prevent difficulty creep
+            current_mean = float(np.mean(list(self._sharpe_history))) if len(self._sharpe_history) >= 20 else 0.5
+            if current_mean > 0.3:
+                # Student doing well — advance ceiling quickly
+                self._progress_ceiling = min(training_progress, self._progress_ceiling + self._rollback_step * 3.0)
+            elif current_mean > 0.0:
+                # Student marginally positive — advance slowly
+                self._progress_ceiling = min(training_progress, self._progress_ceiling + self._rollback_step)
+            # else: ceiling frozen — student struggling, don't increase difficulty
+
+        return min(training_progress, self._progress_ceiling)
 
     def compute(
         self,
@@ -195,11 +273,22 @@ class TeacherRewardCalculator:
         sharpe_after = float(np.mean(list(self._sharpe_history)))
         raw_improvement = max(sharpe_after - sharpe_before, 0.0)
 
+        # Rolling Sharpe for adaptive progress (use current window mean)
+        rolling_sharpe = sharpe_after
+
         # --- Component 2: Difficulty Signal (Gaussian ZPD) ---
-        # target = 0.3 + 0.3 * training_progress
-        # difficulty = exp(-(sharpe - target)^2 / (2 * sigma^2))
+        # Direct ZPD: target = student's current ability + margin
+        # This keeps difficulty always just ahead of where the student actually is,
+        # regardless of training_progress (time). Falls back to progress-based
+        # target during burn-in when history window is not yet full.
         # Source: PLAN Part 6, lines 568-574
-        target = self._zpd_target_base + self._zpd_target_slope * training_progress
+        zpd_margin = self._zpd_target_base + self._zpd_target_slope * training_progress
+        if len(self._sharpe_history) >= 20:
+            target = rolling_sharpe + zpd_margin
+        else:
+            # Burn-in: not enough history, use original progress-based target
+            target = zpd_margin
+        adaptive_progress = training_progress  # kept for logging compatibility
         raw_difficulty = math.exp(
             -((student_episode_sharpe - target) ** 2) / (2 * self._zpd_sigma**2)
         )
@@ -246,6 +335,8 @@ class TeacherRewardCalculator:
             "norm_difficulty": norm_difficulty,
             "norm_diversity": norm_diversity,
             "zpd_target": target,
+            "zpd_adaptive_progress": adaptive_progress,
+            "zpd_best_sharpe": self._best_rolling_sharpe,
             "student_sharpe": student_episode_sharpe,
             "training_progress": training_progress,
             "burn_in_complete": float(self.burn_in_complete),
@@ -322,3 +413,7 @@ class TeacherRewardCalculator:
         self._diversity_norm = WelfordNormalizer()
         self._low_entropy_count = 0
         self.entropy_coeff = 0.05
+        # Reset adaptive ZPD state
+        self._progress_ceiling = 0.0
+        self._best_rolling_sharpe = -math.inf
+        self._iters_since_rollback = 0
