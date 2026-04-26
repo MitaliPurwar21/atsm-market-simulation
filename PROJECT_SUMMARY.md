@@ -286,7 +286,6 @@ Target now stays just ahead of where student actually is. If student degrades, t
 | Mac PPO Teacher 5k (ZPD fix) | ✅ Done | **+1.154** | |
 | Mac No Teacher 5k | ✅ Done | +0.609 | |
 | Mac Random Teacher 5k | ✅ Done | -0.171 | |
-| **HPC Aadi Job 6444394** | **🔄 Running** | — | **All fixes applied, gl056** |
 
 ---
 
@@ -432,5 +431,3 @@ checkpoints/backup/                      — All checkpoint backups
 ```
 
 ---
-
-*Save this file and share with Claude at the start of your next chat.*
