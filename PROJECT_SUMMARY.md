@@ -161,9 +161,24 @@ Root causes found and fixed (all in `ishan-gpu` branch, Apr 13-16):
 24. ✅ `outer_iterations: 30000→5000` — fits 7-day wall time at 1.7 min/iter
 25. ✅ `ManipulatorState batch size mismatch` — teacher can set manipulator count>1, causing N=batch*count but mid=(batch,). Fixed by repeating mid and reshaping outputs in vectorized_market.py
 
+**Key observations:**
+- GPU utilization is bursty: 22-28% during env stepping, spikes to 98% during PPO updates
+- Actual iter speed: ~1.1 min/iter at gpu_batch_size=512 (faster than 1.7 at 1024 due to less memory pressure)
+- BC always early-stops at epoch 45/300, val_loss=0.000066 (very consistent)
+- Sharpe at iter 10: 0.852-0.886, warmup exits around iter 19-20 with rolling Sharpe ~0.908
+- NYU utilization policy (<50%) is a risk — job may get killed. HPC support contact pending.
+- System Python works fine — no need to rebuild conda env
+
+**Config changes:**
+- `outer_iterations: 30000 → 5000`
+- `total_student_steps: 75000000 → 12500000`
+- `gpu_batch_size: 1024 → 512` (in sbatch)
+- `warmup_sharpe_threshold: 0.2 → 0.0` (in yaml)
+- sbatch uses `conda activate base` instead of missing scratch conda env
+
 ---
 
-### Phase 10 — Mac CPU runs + ZPD bug discovery (Session 12, Apr 22-25)
+### Phase 10 — Mac CPU runs + ZPD bug discovery + fix (Session 12, Apr 22-25)
 
 #### Mac Results (1000 iters, CPU, seed=42)
 
@@ -175,7 +190,7 @@ Root causes found and fixed (all in `ishan-gpu` branch, Apr 13-16):
 
 **Key finding:** PPO Teacher > No Teacher > Random Teacher — clear curriculum benefit.
 
-All 3 checkpoints saved at:
+Checkpoints saved at:
 - `checkpoints/mac-full/atsm-mac-full/final.pt`
 - `checkpoints/ablation-no-teacher-fixed/ablation-no-teacher/final.pt`
 - `checkpoints/ablation-random-teacher/ablation-random-teacher/final.pt`
@@ -219,57 +234,73 @@ Target now stays just ahead of where student actually is. If student degrades, t
 - End of training target reasonable ✅
 - 5k simulation: target lower during collapse than recovery ✅
 
-#### Mac Results (5k iters, CPU, seed=42, ZPD fix)
+#### Mac Results (5k iters, CPU, seed=42)
 
-| Run | Iters | Final Sharpe (last 100) | Time |
+| Run | Iters | Final Sharpe (last 100) | Time | Notes |
+|---|---|---|---|---|
+| PPO Teacher (no fix) | 5000 | -0.043 | ~16 hrs | ZPD bug, collapsed |
+| PPO Teacher (ZPD fix) | 5000 | **+1.154** | ~12 hrs | Fixed, stable |
+| No Teacher | 5000 | +0.609 | 110 min | Clean run |
+| Random Teacher | 5000 | -0.171 | 275 min | Noisy but stable |
+
+#### Full Results Table (all Mac runs)
+
+| Condition | 1k Sharpe | 5k Sharpe | Δ |
 |---|---|---|---|
-| PPO Teacher (ZPD fix) | 5000 | **+1.154** | ~12 hrs |
-| PPO Teacher (original, no fix) | 5000 | -0.043 | ~16 hrs |
+| Random Teacher | -0.237 | -0.171 | +0.066 |
+| No Teacher | +0.453 | +0.609 | +0.156 |
+| **PPO Teacher (ZPD fix)** | **+0.597** | **+1.154** | **+0.557** |
 
-**The fix doubled performance vs 1000 iter run (+1.154 vs +0.597) and completely prevented collapse.**
+**Key findings:**
+1. PPO Teacher > No Teacher > Random Teacher — consistent ordering at both 1k and 5k
+2. PPO Teacher benefits most from longer training (+0.557 improvement with ZPD fix)
+3. ZPD fix was essential — without it PPO Teacher collapses to -0.043 at 5k
+4. No Teacher is stable and improves with more iterations
+5. Random Teacher remains negative — diversity alone insufficient, learned curriculum needed
 
-Checkpoint saved at:
-- `checkpoints/mac-full-5k-rollback/atsm-mac-full/final.pt`
-- Backed up at `checkpoints/backup/mac-full-5k-rollback/`
-
-#### Full Results Table (all runs to date)
-
-| Run | Iters | Final Sharpe | Notes |
-|---|---|---|---|
-| Random Teacher | 1000 | -0.237 | Mac CPU |
-| No Teacher | 1000 | +0.453 | Mac CPU |
-| PPO Teacher | 1000 | +0.597 | Mac CPU |
-| PPO Teacher (no fix) | 5000 | -0.043 | Mac CPU, collapsed |
-| **PPO Teacher (ZPD fix)** | **5000** | **+1.154** | **Mac CPU, stable** |
-
-**Next:** Run no-teacher and random-teacher at 5k iters for fair comparison.
+#### All 5k Checkpoints
+- `checkpoints/mac-full-5k-rollback/atsm-mac-full/final.pt` — PPO Teacher 5k (ZPD fix)
+- `checkpoints/ablation-no-teacher-5k/ablation-no-teacher/final.pt` — No Teacher 5k
+- `checkpoints/ablation-random-teacher-5k/ablation-random-teacher/final.pt` — Random Teacher 5k
+- All backed up under `checkpoints/backup/`
 
 ---
 
 ## Current Training Status
 
-| Run | Status | Notes |
-|---|---|---|
-| Mac PPO Teacher 1k | ✅ Done | Sharpe +0.597 |
-| Mac No Teacher 1k | ✅ Done | Sharpe +0.453 |
-| Mac Random Teacher 1k | ✅ Done | Sharpe -0.237 |
-| Mac PPO Teacher 5k (no fix) | ✅ Done | Sharpe -0.043, collapsed |
-| **Mac PPO Teacher 5k (ZPD fix)** | ✅ Done | **Sharpe +1.154** |
-| Mac No Teacher 5k | ⬜ Pending | Need to run |
-| Mac Random Teacher 5k | ⬜ Pending | Need to run |
-| HPC Job 6444394 | 🔄 Running | All fixes applied |
+| Run | Status | Sharpe | Notes |
+|---|---|---|---|
+| Smoke (Mac) | ✅ Done | +0.196 | |
+| Default buggy (Mac) | ✅ Done | -0.227 | warmup never exited |
+| Default warmup fixed (Mac) | ❌ Killed | — | OOM at iter ~270 |
+| HPC Ishan runs | ❌ Killed x3 | — | GPU util <50%, now fixed |
+| HPC Aadi Job 6414248 | ❌ Cancelled | — | Missing GPU util fixes |
+| HPC Aadi Job 6414674 | ❌ Cancelled | +0.852 (iter 10) | |
+| HPC Aadi Job 6420470 | ❌ Cancelled | +0.964 (iter 20) | reduced iters |
+| HPC Aadi Job 6425187 | ❌ OOM | — | gpu_batch_size=1024 |
+| HPC Aadi Job 6427883 | ❌ Crashed | — | ManipulatorState mismatch |
+| Mac PPO Teacher 1k | ✅ Done | +0.597 | |
+| Mac No Teacher 1k | ✅ Done | +0.453 | |
+| Mac Random Teacher 1k | ✅ Done | -0.237 | |
+| Mac PPO Teacher 5k (no fix) | ✅ Done | -0.043 | collapsed |
+| Mac PPO Teacher 5k (ZPD fix) | ✅ Done | **+1.154** | |
+| Mac No Teacher 5k | ✅ Done | +0.609 | |
+| Mac Random Teacher 5k | ✅ Done | -0.171 | |
+| **HPC Aadi Job 6444394** | **🔄 Running** | — | **All fixes applied, gl056** |
 
 ---
 
 ## What Needs to Be Done (In Order)
 
-1. ⬜ **Run no-teacher 5k** on Mac for fair comparison
-2. ⬜ **Run random-teacher 5k** on Mac for fair comparison
-3. ⬜ **Generate figures** — learning curves (all runs), comparison table
-4. ⬜ **Build slides** — architecture, results, stress scenarios (4 minimum)
-5. ⬜ **Present Apr 29**
-6. ⬜ **Post-presentation:** 5 seeds, full eval, SHAP, ablations, paper writing
-7. ⬜ **Ishan's Adaptive-ZPD redesign** — EMA target, tanh gradient, vector reward (paper contribution)
+1. ⬜ **Generate figures** — learning curves (Sharpe over iters, all 3 conditions), comparison table
+2. ⬜ **Build slides** — architecture, ZPD fix story, results (4 minimum)
+3. ⬜ **Present Apr 29**
+4. ⬜ **Post-presentation:** 5 seeds on HPC, full eval (15 baselines, 9 stress scenarios)
+5. ⬜ **Statistical tests** — Welch t-test, Cohen's d, PyMC
+6. ⬜ **Real data validation** (Binance BTC/ETH/SOL/BNB/ADA)
+7. ⬜ **SHAP + ablations** — what market features drive student decisions
+8. ⬜ **Ishan's Adaptive-ZPD redesign** — EMA target (α=0.01), tanh gradient, windowed Welford, revert-to-best, vector reward (Sortino+Calmar+regime_coverage) — paper contribution
+9. ⬜ **Submit ICAIF June**
 
 ---
 
@@ -279,6 +310,7 @@ Checkpoint saved at:
 # SSH in (fix host key if needed)
 ssh-keygen -R login.torch.hpc.nyu.edu
 ssh -o KexAlgorithms=curve25519-sha256 at7095@login.torch.hpc.nyu.edu
+# Type 'yes' when prompted
 
 # Navigate
 cd /scratch/at7095/student-teacher
@@ -311,7 +343,7 @@ caffeinate -i env PYTHONUNBUFFERED=1 python scripts/train.py \
     --zoo-checkpoints zoo_checkpoints/mac-full \
     --log-level INFO 2>&1 | tee logs/mac_full_5k_rollback.log
 
-# No Teacher 5k — PENDING
+# No Teacher 5k — DONE
 caffeinate -i env PYTHONUNBUFFERED=1 python scripts/train.py \
     --config configs/ablation_no_teacher_mac.yaml \
     --device cpu \
@@ -319,7 +351,7 @@ caffeinate -i env PYTHONUNBUFFERED=1 python scripts/train.py \
     --zoo-checkpoints zoo_checkpoints/mac-full \
     --log-level INFO 2>&1 | tee logs/ablation_no_teacher_5k.log
 
-# Random Teacher 5k — PENDING
+# Random Teacher 5k — DONE
 caffeinate -i env PYTHONUNBUFFERED=1 python scripts/train.py \
     --config configs/ablation_random_teacher_mac.yaml \
     --device cpu \
@@ -350,7 +382,9 @@ grep -E "Outer iter" logs/<logfile>.log | tail -5
 
 ## Key Numbers for the Paper
 
-- Mac CPU (seed=42, 5k iters, ZPD fix): PPO Teacher +1.154, No Teacher +0.453, Random -0.237
+- Mac CPU, seed=42, 5k iters (ZPD fix): PPO Teacher +1.154, No Teacher +0.609, Random -0.171
+- Mac CPU, seed=42, 1k iters: PPO Teacher +0.597, No Teacher +0.453, Random -0.237
+- Consistent ordering at both scales: PPO Teacher > No Teacher > Random Teacher
 - Teacher beats no-teacher: 6/10 scenarios (pre-bugfix, needs HPC reconfirmation)
 - Best Sharpe: 2.37 (pre-bugfix), 0.964 at iter 20 (job 6420470, fixed code)
 - Warmup exits ~iter 19-20 with rolling Sharpe ~0.908
@@ -365,10 +399,11 @@ grep -E "Outer iter" logs/<logfile>.log | tail -5
 ## Known Issues / Risks
 
 - **NYU GPU utilization policy** — bursty workload averages ~30-40%, may get killed. Contact HPC support.
-- **`test_different_seeds_produce_different_trajectories`** — pre-existing test failure, not related to training.
+- **`test_different_seeds_produce_different_trajectories`** — pre-existing test failure, not related to training. Root cause: RNG seeding doesn't propagate through price process. Low priority.
 - **Agent loop bottleneck** — 15 agents processed sequentially in Python loop, keeps GPU at 22-24% between PPO updates. Fix post-presentation by batching agent operations.
-- **W&B not configured** — training runs without experiment tracking.
-- **5k ablation runs pending** — no-teacher and random-teacher at 5k iters not yet run. 1k results used for now.
+- **W&B not configured** — training runs without experiment tracking. Set up with `echo "export WANDB_API_KEY=<key>" > /scratch/at7095/.wandb_env`
+- **Single seed** — all Mac runs seed=42. Statistical significance needs 5+ seeds on HPC.
+- **warmup=True in logs** — cosmetic logging issue, not functional. Confirmed checkpoint saves warmup_complete=True correctly.
 
 ---
 
@@ -391,6 +426,8 @@ scripts/hpc/train_full.sbatch            — GPU util watchdog, system conda, PY
 docs/CHANGELOG.md                        — Full fix history (Ishan)
 docs/DESIGN_DECISIONS.md                 — All architectural decisions
 checkpoints/mac-full-5k-rollback/        — PPO Teacher 5k ZPD fix checkpoint
+checkpoints/ablation-no-teacher-5k/      — No Teacher 5k checkpoint
+checkpoints/ablation-random-teacher-5k/  — Random Teacher 5k checkpoint
 checkpoints/backup/                      — All checkpoint backups
 ```
 
