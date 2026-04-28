@@ -100,6 +100,24 @@ def plot_1k():
     apply_style(ax, "Learning Curves — 1000 Iterations (Mac CPU, seed=42)",
                 "Outer Iteration", "Sharpe Ratio (smoothed)")
     ax.set_xlim(0, 1000)
+
+    # Annotations
+    ax.annotate("PPO Teacher peaks\n(curriculum benefit)",
+                xy=(430, 0.84), xytext=(200, 0.88),
+                fontsize=9, color=COLORS["PPO Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["PPO Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["PPO Teacher"], alpha=0.8))
+    ax.annotate("Random Teacher\nstruggles throughout",
+                xy=(350, -0.6), xytext=(500, -0.65),
+                fontsize=9, color=COLORS["Random Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["Random Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["Random Teacher"], alpha=0.8))
+    ax.annotate("No Teacher: steady\nbut limited ceiling",
+                xy=(700, 0.57), xytext=(550, 0.75),
+                fontsize=9, color=COLORS["No Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["No Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["No Teacher"], alpha=0.8))
+
     plt.tight_layout()
     out = os.path.join(OUT_DIR, "learning_curves_1k.png")
     plt.savefig(out, dpi=150, bbox_inches="tight"); plt.close()
@@ -125,6 +143,19 @@ def plot_5k():
     apply_style(ax, "Learning Curves — 5000 Iterations (ZPD Fix, Mac CPU, seed=42)",
                 "Outer Iteration", "Sharpe Ratio (smoothed)")
     ax.set_xlim(0, 5000)
+
+    # Annotations
+    ax.annotate("PPO Teacher recovers\n& keeps improving",
+                xy=(4500, 0.72), xytext=(3000, 0.68),
+                fontsize=9, color=COLORS["PPO Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["PPO Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["PPO Teacher"], alpha=0.8))
+    ax.annotate("No Teacher plateaus\nearly (~iter 500)",
+                xy=(800, 0.54), xytext=(1500, 0.70),
+                fontsize=9, color=COLORS["No Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["No Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["No Teacher"], alpha=0.8))
+
     plt.tight_layout()
     out = os.path.join(OUT_DIR, "learning_curves_5k.png")
     plt.savefig(out, dpi=150, bbox_inches="tight"); plt.close()
@@ -149,6 +180,14 @@ def plot_comparison():
     ax.set_xticklabels(conditions, fontsize=12)
     apply_style(ax, "Final Sharpe Ratio — 1k vs 5k Iterations",
                 "", "Final Sharpe (last 100 iters)")
+
+    # 2x improvement callout for PPO Teacher
+    ax.annotate("2x improvement\nwith ZPD fix",
+                xy=(2 + width/2, 1.154), xytext=(1.5, 1.05),
+                fontsize=9, color=COLORS["PPO Teacher"], fontweight="bold",
+                arrowprops=dict(arrowstyle="->", color=COLORS["PPO Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["PPO Teacher"], alpha=0.8))
+
     plt.tight_layout()
     out = os.path.join(OUT_DIR, "results_comparison.png")
     plt.savefig(out, dpi=150, bbox_inches="tight"); plt.close()
@@ -177,10 +216,164 @@ def plot_zpd_collapse():
     plt.savefig(out, dpi=150, bbox_inches="tight"); plt.close()
     print(f"Saved: {out}")
 
+
+# ── Figure 5: Combined 1k+5k side by side ────────────────────────────────────
+def plot_combined():
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5), sharey=False)
+
+    # 1k
+    for label, fname, ls in [
+        ("PPO Teacher",    "mac_full.log",                   "-"),
+        ("No Teacher",     "ablation_no_teacher_fixed.log",  "--"),
+        ("Random Teacher", "ablation_random_teacher.log",    ":"),
+    ]:
+        path = os.path.join(LOG_DIR, fname)
+        if not os.path.exists(path): continue
+        iters, sharpes = parse_log_simple(path, max_iter=1000)
+        if len(iters) == 0: continue
+        ax1.plot(iters, smooth(sharpes, 30), color=COLORS[label],
+                linestyle=ls, linewidth=2, label=label, alpha=0.9)
+
+    ax1.set_title("1000 Iterations", fontsize=13, fontweight="bold")
+    ax1.set_xlabel("Outer Iteration", fontsize=11)
+    ax1.set_ylabel("Sharpe Ratio (smoothed)", fontsize=11)
+    ax1.axhline(0, color="gray", linewidth=0.8, linestyle="--", alpha=0.6)
+    ax1.legend(fontsize=10)
+    ax1.grid(True, alpha=0.3)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.set_xlim(0, 1000)
+
+    # 5k
+    for label, key, ls in [
+        ("PPO Teacher",    "ppo_5k",        "-"),
+        ("No Teacher",     "no_teacher_5k", "--"),
+        ("Random Teacher", "random_5k",     ":"),
+    ]:
+        fname, t_start, t_end = LOGS_5K[key]
+        path = os.path.join(LOG_DIR, fname)
+        if not os.path.exists(path): continue
+        iters, sharpes = parse_log_windowed(path, t_start, t_end)
+        if len(iters) == 0: continue
+        ax2.plot(iters, smooth(sharpes, 100), color=COLORS[label],
+                linestyle=ls, linewidth=2, label=label, alpha=0.9)
+
+    ax2.set_title("5000 Iterations (ZPD Fix)", fontsize=13, fontweight="bold")
+    ax2.set_xlabel("Outer Iteration", fontsize=11)
+    ax2.axhline(0, color="gray", linewidth=0.8, linestyle="--", alpha=0.6)
+    ax2.legend(fontsize=10)
+    ax2.grid(True, alpha=0.3)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+    ax2.set_xlim(0, 5000)
+
+    # Annotation: No Teacher plateau
+    ax2.annotate("No Teacher plateaus early\n(fixed market, fast convergence)",
+                xy=(800, 0.55), xytext=(1500, 0.72),
+                fontsize=9, color=COLORS["No Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["No Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["No Teacher"], alpha=0.8))
+
+    # Annotation: PPO Teacher keeps learning
+    ax2.annotate("PPO Teacher keeps improving\n(curriculum diversity)",
+                xy=(4500, 0.72), xytext=(2800, 0.65),
+                fontsize=9, color=COLORS["PPO Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["PPO Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["PPO Teacher"], alpha=0.8))
+
+    fig.suptitle("Learning Curves: PPO Teacher > No Teacher > Random Teacher",
+                 fontsize=14, fontweight="bold", y=1.02)
+    plt.tight_layout()
+    out = os.path.join(OUT_DIR, "learning_curves_combined.png")
+    plt.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {out}")
+
+
+# ── Figure 6: Boxplot of last 500 iters ──────────────────────────────────────
+def plot_boxplot():
+    data_1k = {}
+    data_5k = {}
+
+    # 1k — last 500 iters
+    for label, fname in [
+        ("PPO Teacher",    "mac_full.log"),
+        ("No Teacher",     "ablation_no_teacher_fixed.log"),
+        ("Random Teacher", "ablation_random_teacher.log"),
+    ]:
+        path = os.path.join(LOG_DIR, fname)
+        if not os.path.exists(path): continue
+        iters, sharpes = parse_log_simple(path, max_iter=1000)
+        mask = iters >= 500
+        if mask.sum() > 0:
+            data_1k[label] = sharpes[mask]
+
+    # 5k — last 500 iters
+    for label, key in [
+        ("PPO Teacher",    "ppo_5k"),
+        ("No Teacher",     "no_teacher_5k"),
+        ("Random Teacher", "random_5k"),
+    ]:
+        fname, t_start, t_end = LOGS_5K[key]
+        path = os.path.join(LOG_DIR, fname)
+        if not os.path.exists(path): continue
+        iters, sharpes = parse_log_windowed(path, t_start, t_end)
+        mask = iters >= 4500
+        if mask.sum() > 0:
+            data_5k[label] = sharpes[mask]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    labels = ["PPO Teacher", "No Teacher", "Random Teacher"]
+    colors = [COLORS[l] for l in labels]
+
+    for ax, data, title in [
+        (ax1, data_1k, "Last 500 Iters — 1k Run"),
+        (ax2, data_5k, "Last 500 Iters — 5k Run (ZPD Fix)"),
+    ]:
+        plot_data = [data.get(l, np.array([])) for l in labels]
+        # Clip extreme outliers for readability
+        plot_data_clipped = [np.clip(d, -5, 5) if len(d) > 0 else d for d in plot_data]
+        bp = ax.boxplot(plot_data_clipped, patch_artist=True, notch=False,
+                       medianprops=dict(color="black", linewidth=2))
+        for patch, color in zip(bp["boxes"], colors):
+            patch.set_facecolor(color)
+            patch.set_alpha(0.7)
+        ax.set_xticklabels(labels, fontsize=11)
+        ax.set_title(title, fontsize=13, fontweight="bold")
+        ax.set_ylabel("Sharpe Ratio", fontsize=11)
+        ax.axhline(0, color="gray", linewidth=0.8, linestyle="--", alpha=0.6)
+        ax.grid(True, alpha=0.3, axis="y")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    fig.suptitle("Sharpe Distribution — Final Training Phase",
+                 fontsize=14, fontweight="bold")
+
+    # Annotations on right (5k) plot
+    ax2.annotate("Highest median\n(curriculum benefit)",
+                xy=(1, 0.5), xytext=(1.4, 2.5),
+                fontsize=9, color=COLORS["PPO Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["PPO Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["PPO Teacher"], alpha=0.8))
+    ax2.annotate("Most consistent\n(tight IQR)",
+                xy=(2, 0.5), xytext=(2.2, 2.0),
+                fontsize=9, color=COLORS["No Teacher"],
+                arrowprops=dict(arrowstyle="->", color=COLORS["No Teacher"], lw=1.5),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=COLORS["No Teacher"], alpha=0.8))
+
+    plt.tight_layout()
+    out = os.path.join(OUT_DIR, "sharpe_boxplot.png")
+    plt.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {out}")
+
+
 if __name__ == "__main__":
     print("Generating figures...")
     plot_1k()
     plot_5k()
     plot_comparison()
     plot_zpd_collapse()
+    plot_combined()
+    plot_boxplot()
     print(f"\nAll figures saved to ./{OUT_DIR}/")
