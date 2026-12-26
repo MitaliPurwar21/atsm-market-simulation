@@ -3,7 +3,7 @@
 
 Usage:
     python scripts/train.py --config configs/default.yaml
-    python scripts/train.py --config configs/hpc_full.yaml --device cuda
+    python scripts/train.py --config configs/mac.yaml --teacher none --seed 42
     python scripts/train.py --config configs/smoke.yaml  # quick test
 
 Source: PLAN Part 14, Step 37
@@ -12,6 +12,7 @@ Source: PLAN Part 14, Step 37
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
 import os
 import sys
@@ -31,9 +32,21 @@ from atsm.agents.teacher.bo_teacher import BOTeacher
 from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
 from atsm.configs.loader import load_config
 from atsm.core.types import TeacherType
+from atsm.training.checkpointing import find_latest_checkpoint, save_checkpoint
 from atsm.training.outer_loop import train_outer_loop
 
 logger = logging.getLogger(__name__)
+
+
+def write_history(path: Path, history: dict[str, Any]) -> None:
+    """Write per-iteration training metrics to CSV."""
+    columns = [k for k, v in history.items() if isinstance(v, list) and v]
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["iteration", *columns])
+        rows = zip(*(history[k] for k in columns), strict=True)
+        for i, row in enumerate(rows, start=1):
+            writer.writerow([i, *(float(x) for x in row)])
 
 
 def main() -> None:
@@ -61,7 +74,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--resume", type=str, default=None,
-        help="Path to checkpoint to resume from",
+        help="Checkpoint to resume from, or 'auto' for the latest checkpoint "
+             "of this run (starts fresh if there is none)",
     )
     parser.add_argument(
         "--zoo-checkpoints", type=str, default=None,
@@ -80,6 +94,20 @@ def main() -> None:
         "--gpu-batch-size", type=int, default=2048,
         help="Number of parallel envs for GPU market env (default: 2048)",
     )
+    parser.add_argument(
+        "--teacher", type=str, default=None,
+        choices=[t.value for t in TeacherType],
+        help="Override the teacher type. All other settings stay identical, "
+             "so conditions remain comparable",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="Override the random seed",
+    )
+    parser.add_argument(
+        "--iterations", type=int, default=None,
+        help="Override training.outer_iterations",
+    )
     args = parser.parse_args()
 
     # Setup logging
@@ -91,6 +119,14 @@ def main() -> None:
 
     # Load config
     config = load_config(args.config)
+    if args.iterations is not None:
+        config.training.outer_iterations = args.iterations
+    if args.teacher is not None:
+        config.teacher.type = TeacherType(args.teacher)
+        config.name = f"{config.name}-{args.teacher}"
+    if args.seed is not None:
+        config.seed = args.seed
+        config.name = f"{config.name}-seed{args.seed}"
     logger.info("Experiment: %s (seed=%d)", config.name, config.seed)
 
     # Set seeds
@@ -110,17 +146,16 @@ def main() -> None:
     # Create checkpoint dir
     ckpt_dir = Path(args.checkpoint_dir) / config.name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if args.resume == "auto":
+        if (ckpt_dir / "final.pt").exists():
+            logger.info("%s is already complete, nothing to do", config.name)
+            return
+        latest = find_latest_checkpoint(ckpt_dir)
+        args.resume = str(latest) if latest is not None else None
 
     # Build student network
-    dim_ff = config.student.dim_ff or (config.student.hidden_dim * 4)
-    student_network = AssetTemporalTransformer(
-        num_assets=config.market.num_assets,
-        d_model=config.student.hidden_dim,
-        n_layers=config.student.num_layers,
-        n_heads=config.student.num_heads,
-        dim_ff=dim_ff,
-        lstm_hidden=config.student.lstm_hidden,
-        dropout=config.student.dropout,
+    student_network = AssetTemporalTransformer.from_config(
+        config.student, config.market.num_assets
     ).to(device)
 
     param_count = sum(p.numel() for p in student_network.parameters())
@@ -216,8 +251,11 @@ def main() -> None:
     #    the 80m wall_limit budget never covers enough outer iters to
     #    reach the periodic checkpoint cadence, breaking the chain.
     if config.student.imitation_pretrain and not args.resume:
-        from atsm.training.imitation import collect_expert_data, train_behavioral_cloning
         from atsm.envs.market_env import MultiAssetMarketEnv
+        from atsm.training.imitation import (
+            collect_expert_data,
+            train_behavioral_cloning,
+        )
 
         logger.info("Running imitation pre-training (behavioral cloning)")
         bc_env = MultiAssetMarketEnv(
@@ -306,8 +344,6 @@ def main() -> None:
     # receives the live optimizer state dicts and the composed training
     # state bundle; it writes a single checkpoint_<iter>.pt via the same
     # save_checkpoint helper used for final.pt.
-    from atsm.training.checkpointing import save_checkpoint
-
     def _save_callback(next_iter: int, state_bundle: dict[str, Any]) -> None:
         ckpt_path = ckpt_dir / f"checkpoint_{next_iter:06d}.pt"
         extra: dict[str, Any] = dict(state_bundle)
@@ -404,6 +440,7 @@ def main() -> None:
         if sentinel_path.exists():
             sentinel_path.unlink()
         logger.info("Saved final checkpoint to %s", ckpt_dir / "final.pt")
+        write_history(ckpt_dir / "history.csv", history)
     else:
         # H2 fix: refuse to resubmit if no forward progress. Without
         # this guard, a wall-limit-below-one-iter config would loop

@@ -15,6 +15,7 @@ Source: PLAN Part 8, lines 720-724
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,11 @@ def save_checkpoint(
     if extra_state:
         checkpoint["extra_state"] = extra_state
 
-    torch.save(checkpoint, path)
+    # Write to a temporary file first so an interrupted save (job time limit,
+    # power loss) cannot leave a truncated checkpoint behind.
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, tmp_path)
+    os.replace(tmp_path, path)
     logger.info("Saved checkpoint at iteration %d to %s", iteration, path)
 
 

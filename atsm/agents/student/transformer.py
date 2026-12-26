@@ -17,6 +17,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from atsm.core.types import StudentConfig
+
 
 class TransformerBlock(nn.Module):
     """Pre-norm Transformer block with multi-head self-attention.
@@ -179,6 +181,29 @@ class AssetTemporalTransformer(nn.Module):
             nn.Linear(256, 1),
         )
 
+    @classmethod
+    def from_config(
+        cls, config: StudentConfig, num_assets: int = 5
+    ) -> AssetTemporalTransformer:
+        """Build the network described by a student config.
+
+        Args:
+            config: Student configuration.
+            num_assets: Number of tradeable assets.
+
+        Returns:
+            Untrained network.
+        """
+        return cls(
+            num_assets=num_assets,
+            d_model=config.hidden_dim,
+            n_layers=config.num_layers,
+            n_heads=config.num_heads,
+            dim_ff=config.dim_ff or config.hidden_dim * 4,
+            lstm_hidden=config.lstm_hidden,
+            dropout=config.dropout,
+        )
+
     def forward(
         self,
         obs: torch.Tensor,
@@ -293,6 +318,24 @@ class AssetTemporalTransformer(nn.Module):
         entropy = dirichlet.entropy()
 
         return action, log_prob, entropy, value, new_lstm_state
+
+    def get_mean_action(
+        self,
+        obs: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Return the mean of the Dirichlet policy, for evaluation.
+
+        Args:
+            obs: Observation tensor shape (batch, 769).
+            lstm_state: LSTM state or None.
+
+        Returns:
+            Tuple of (weights, new_lstm_state).
+        """
+        policy_logits, _, new_lstm_state = self.forward(obs, lstm_state)
+        concentration = F.softplus(policy_logits) + 1.0
+        return concentration / concentration.sum(-1, keepdim=True), new_lstm_state
 
     def get_value(
         self,

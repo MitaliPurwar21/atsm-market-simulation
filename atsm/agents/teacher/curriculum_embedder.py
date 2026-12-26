@@ -7,7 +7,8 @@ class CurriculumEmbedder(nn.Module):
     """Small MLP to embed config vectors into teacher observation.
     
     Takes 27-dim config vector -> outputs 64-dim embedding.
-    Trained end-to-end with the teacher network.
+    Used as a fixed random projection: the outer loop calls it without
+    gradients, so its weights are not trained.
     
     Source: PLAN Part 8, lines 477-488 (fix for Bug 3)
     """

@@ -19,7 +19,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from atsm.agents.student.reward import RewardCalculator
 from atsm.core.types import PPOConfig
 from atsm.training.ppo import PPOAgent, RolloutBuffer
 
@@ -78,8 +77,7 @@ def train_student(
     # Initialize episode
     obs_np, info = env.reset(seed=seed)
     lstm_state = network.init_lstm_state(batch_size=1, device=device)
-    reward_calc = RewardCalculator(num_assets=env.config.num_assets)
-    reward_calc.reset(initial_value=info["portfolio_value"])
+    prev_value = float(info["portfolio_value"])
 
     episode_return = 0.0
     episode_returns_list: list[float] = []  # returns within current episode
@@ -107,17 +105,16 @@ def train_student(
 
             action_np = action.cpu().numpy().squeeze(0)
             next_obs, reward, terminated, truncated, info = env.step(action_np)
-            # Use env reward directly (already includes DSR + turnover + drawdown)
-            # No need for duplicate RewardCalculator
+            # The env reward already includes DSR, turnover and drawdown terms.
 
             episode_return += reward
             episode_length += 1
             episode_returns_list.append(
-                (info["portfolio_value"] - prev_value)
-                / max(prev_value, 1.0)
+                (info["portfolio_value"] - prev_value) / prev_value
                 if prev_value > 0
                 else 0.0
             )
+            prev_value = float(info["portfolio_value"])
 
             buffer.add(
                 obs=obs_np,
@@ -160,7 +157,7 @@ def train_student(
                 # Reset for new episode
                 obs_np, info = env.reset()
                 lstm_state = network.init_lstm_state(batch_size=1, device=device)
-                reward_calc.reset(initial_value=info["portfolio_value"])
+                prev_value = float(info["portfolio_value"])
                 episode_return = 0.0
                 episode_returns_list = []
                 episode_length = 0

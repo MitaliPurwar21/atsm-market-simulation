@@ -7,8 +7,9 @@ vectorization) can be proven bit-exact against the pre-refactor baseline.
 Run pattern:
     pytest tests/unit/test_refactor_equivalence.py
 
-Golden fixture is created on first run (skipped) and asserted on subsequent
-runs. Delete the golden file to regenerate after intentional semantic edits.
+The golden file is created on first run (skipped) and asserted on subsequent
+runs. Rounding differs between CPUs, so the file is local to each machine and
+not committed. Delete it to regenerate after intentional semantic edits.
 
 Seed discipline:
 * torch.manual_seed(GLOBAL_SEED) — global RNG used by torch.randperm inside

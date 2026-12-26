@@ -9,7 +9,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from atsm.core.types import MarketConfig
+from atsm.agents.zoo import noise  # noqa: F401  (registers the agent type)
+from atsm.core.types import AgentConfig, AgentType, MarketConfig
 from atsm.envs.market_env import MultiAssetMarketEnv
 
 
@@ -92,8 +93,10 @@ class TestMarketEnvSmokeTest:
     def test_different_seeds_produce_different_trajectories(self) -> None:
         """Different seeds should produce different price paths."""
         config = MarketConfig()
-        env1 = MultiAssetMarketEnv(config=config, seed=42)
-        env2 = MultiAssetMarketEnv(config=config, seed=999)
+        # Without agents nobody moves the book, so mid prices would stay equal.
+        agents = [AgentConfig(agent_type=AgentType.NOISE, count=5)]
+        env1 = MultiAssetMarketEnv(config=config, agent_configs=agents, seed=42)
+        env2 = MultiAssetMarketEnv(config=config, agent_configs=agents, seed=999)
 
         obs1, _ = env1.reset(seed=42)
         obs2, _ = env2.reset(seed=999)

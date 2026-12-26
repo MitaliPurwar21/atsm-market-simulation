@@ -694,18 +694,14 @@ class MultiAssetMarketEnv(gym.Env):
 
         # Volume concentration (Herfindahl index)
         # Sum of squared volume shares across assets
-        total_vol = sum(
-            self._order_books[i].get_total_volume(OrderSide.BUY)
-            + self._order_books[i].get_total_volume(OrderSide.SELL)
-            for i in range(self._num_assets)
-        )
+        volumes = [
+            book.get_total_volume(OrderSide.BUY)
+            + book.get_total_volume(OrderSide.SELL)
+            for book in self._order_books
+        ]
+        total_vol = sum(volumes)
         if total_vol > 0:
-            shares = [
-                (self._order_books[i].get_total_volume(OrderSide.BUY)
-                 + self._order_books[i].get_total_volume(OrderSide.SELL)) / total_vol
-                for i in range(self._num_assets)
-            ]
-            obs[2] = sum(s * s for s in shares)
+            obs[2] = sum((v / total_vol) ** 2 for v in volumes)
 
         # Spread trend: current mean spread minus 10-step-ago mean spread
         # (history is updated once per step in _update_histories, not here,
@@ -845,9 +841,10 @@ class MultiAssetMarketEnv(gym.Env):
             if mid is not None:
                 mid_prices[i] = mid
             else:
-                # Try last trade price first, fall back to fundamental
-                last_trade = self._order_books[i].get_last_trade_price()
-                mid_prices[i] = last_trade if last_trade is not None else fundamental_prices[i]
+                # One side of the book is empty. The fundamental price is the
+                # only stable reference here: with the last trade price as
+                # fallback, assets without a market maker drift to zero.
+                mid_prices[i] = fundamental_prices[i]
         return mid_prices
 
     def _compute_current_weights(
@@ -884,6 +881,7 @@ class MultiAssetMarketEnv(gym.Env):
         return {
             "step": self._step_count,
             "portfolio_value": self._portfolio_value,
+            "weights": self._prev_weights.copy(),
             "cash": self._cash,
             "positions": self._positions.copy(),
             "regime": self._price_process.get_regime().name,

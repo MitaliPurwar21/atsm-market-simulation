@@ -259,9 +259,10 @@ def train_outer_loop(
             collapse_patience=teacher_config.collapse_patience,
         )
     teacher_reward_calc = TeacherRewardCalculator(**teacher_reward_kwargs)
-    # Create curriculum embedder (trained with teacher)
+    # Fixed random projection of recent configs into the teacher observation.
+    # It receives no gradient, so its weights must be checkpointed: a fresh
+    # projection after resume would change what the teacher observes.
     curriculum_embedder = CurriculumEmbedder(input_dim=27, output_dim=64).to(device)
-    
 
     # Teacher rollout buffer (collects teacher experiences for PPO update)
     teacher_buffer: RolloutBuffer | None = None
@@ -333,6 +334,9 @@ def train_outer_loop(
             for k in history:
                 if k in _saved_history:
                     history[k] = list(_saved_history[k])
+        _saved_embedder = initial_state.get("curriculum_embedder")
+        if _saved_embedder is not None:
+            curriculum_embedder.load_state_dict(_saved_embedder)
         _saved_calc = initial_state.get("teacher_reward_calc")
         if _saved_calc is not None:
             teacher_reward_calc = _saved_calc
@@ -388,6 +392,7 @@ def train_outer_loop(
             "history": {k: list(v) for k, v in history.items()},
             "teacher_reward_calc": teacher_reward_calc,
             "teacher_buffer": teacher_buffer,
+            "curriculum_embedder": curriculum_embedder.state_dict(),
             "teacher_entropy_coeff": teacher_ppo_config.entropy_coeff,
             "next_iteration": it + 1,
             # PPOAgent-owned Adam state — caller threads these to
@@ -442,9 +447,9 @@ def train_outer_loop(
                 per_agent_diff[at_idx] = float(np.mean(at_sharpes[-50:]))
 
         teacher_obs = _build_teacher_observation(
-        device=device,
-        curriculum_embedder=curriculum_embedder,
-        sharpe_history=student_sharpe_history,
+            device=device,
+            curriculum_embedder=curriculum_embedder,
+            sharpe_history=student_sharpe_history,
             training_progress=training_progress,
             sortino_history=student_sortino_history,
             drawdown_history=student_drawdown_history,
@@ -826,7 +831,7 @@ def _build_teacher_observation(
 
     # Curriculum embedding: simple PCA-like compression of recent configs
     if config_history and len(config_history) >= 2:
-        # Use last 10 configs (not 20) and embed with trained MLP
+        # Project the last 10 configs and average them
         recent_configs = config_history[-10:]
         config_tensor = torch.tensor(np.array(recent_configs), dtype=torch.float32, device=device)
         with torch.no_grad():
