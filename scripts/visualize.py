@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 
 import numpy as np
@@ -24,13 +25,11 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from atsm.viz.figures import (
-    plot_drawdown_comparison,
     plot_head_to_head,
     plot_learning_curves,
     plot_radar_chart,
     plot_robustness_gap,
     plot_stress_heatmap,
-    plot_teacher_improvement_delta,
     save_figure,
 )
 
@@ -43,6 +42,10 @@ def main() -> None:
     parser.add_argument(
         "--results", type=str, required=True,
         help="Path to results directory (containing raw_results.csv, summary.csv, etc.)",
+    )
+    parser.add_argument(
+        "--runs", type=str, default=None,
+        help="Directory with training runs, for the learning curves",
     )
     parser.add_argument(
         "--output", type=str, default=None,
@@ -69,7 +72,7 @@ def main() -> None:
     fmt = args.format
 
     # Load data
-    raw = pl.read_csv(str(results_dir / "raw_results.csv"))
+    pl.read_csv(str(results_dir / "raw_results.csv"))
     summary = pl.read_csv(str(results_dir / "summary.csv"))
     h2h = pl.read_csv(str(results_dir / "head_to_head.csv"))
     robustness = pl.read_csv(str(results_dir / "robustness.csv"))
@@ -123,11 +126,23 @@ def main() -> None:
     fig7 = plot_stress_heatmap(baseline_list, scenarios, sharpe_matrix)
     save_figure(fig7, str(fig_dir / f"fig7_stress_heatmap.{fmt}"))
 
-    logger.info("Saved %d figures to %s", 4, fig_dir)
-    logger.info(
-        "Note: Figures 1, 4, 6, 8 require training history data. "
-        "Generate them after training with --history flag."
-    )
+    # --- Figure 1: Learning curves, averaged over training seeds ---
+    if args.runs is not None:
+        by_condition: dict[str, list[list[float]]] = {}
+        for path in sorted(Path(args.runs).glob("*/history.csv")):
+            condition = path.parent.name.split("-seed")[0]
+            sharpe = pl.read_csv(path)["student_sharpe"].to_list()
+            by_condition.setdefault(condition, []).append(sharpe)
+        curves = {}
+        for condition, runs in by_condition.items():
+            length = min(len(run) for run in runs)
+            curves[condition] = np.mean([run[:length] for run in runs], axis=0).tolist()
+        fig1 = plot_learning_curves(
+            curves, title="Training Sharpe (each condition in its own markets)"
+        )
+        save_figure(fig1, str(fig_dir / f"fig1_learning_curves.{fmt}"))
+
+    logger.info("Saved figures to %s", fig_dir)
 
 
 if __name__ == "__main__":

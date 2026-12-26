@@ -1,249 +1,189 @@
-"""Evaluation runner: orchestrates baselines x scenarios and builds results table.
+"""Evaluate strategies on the live market environment.
 
-Runs every baseline strategy across normal and stress scenarios, collects
-EpisodeMetrics per episode, and aggregates into a polars DataFrame for
-paper-ready comparison tables.
-
-Pipeline:
-    1. For each (baseline, scenario) pair:
-       a. Construct environment from scenario config
-       b. Run N episodes with different seeds
-       c. Collect EpisodeMetrics per episode
-    2. Aggregate into polars DataFrame with mean/std per metric
-    3. Compute robustness gap per baseline (normal vs stress)
-
-Source: PLAN Part 9, lines 788-820; Part 14, Step 32
+Every strategy trades in the same simulated markets: for a given scenario and
+seed, all strategies face the same price process, regimes and agent population.
+Results therefore reflect what each strategy earned, and differences can be
+tested as paired comparisons.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict
+from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, replace
 from typing import Any
 
 import numpy as np
 import polars as pl
-from numpy.typing import NDArray
 
 from atsm.core.constants import EVAL_SEEDS
-from atsm.core.types import EpisodeMetrics
-from atsm.evaluation.baselines import BaselineStrategy, get_all_baselines
-from atsm.evaluation.metrics import (
-    compute_episode_metrics,
+from atsm.core.types import AgentConfig, EpisodeMetrics, MarketConfig, TeacherType
+from atsm.envs.market_env import MultiAssetMarketEnv
+from atsm.evaluation.baselines import (
+    STUDENT_LABELS,
+    BaselineStrategy,
+    get_all_baselines,
 )
+from atsm.evaluation.metrics import compute_episode_metrics
+from atsm.evaluation.statistical import paired_ttest
 from atsm.evaluation.stress import StressScenario, get_all_stress_scenarios
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# Single episode runner (no env dependency — works with synthetic data too)
-# ---------------------------------------------------------------------------
+# Weight changes below this size do not count as a trade.
+_TRADE_THRESHOLD = 0.01
 
 
-def run_baseline_episode(
+def run_episode(
     strategy: BaselineStrategy,
-    observations: list[NDArray[np.float64]],
-    portfolio_values: NDArray[np.float64],
+    market_config: MarketConfig,
+    agent_configs: list[AgentConfig],
+    seed: int,
 ) -> EpisodeMetrics:
-    """Run a baseline strategy on a sequence of observations.
+    """Let a strategy trade one full episode and measure the outcome.
 
-    This is env-agnostic: given pre-recorded observations and portfolio
-    values, it runs the strategy and computes metrics. Used for both
-    live evaluation (with real env) and offline replay.
+    Turnover is computed from the weights actually held, so orders that the
+    book could not fill do not count.
 
     Args:
-        strategy: Baseline strategy to evaluate.
-        observations: List of observation vectors, one per step.
-        portfolio_values: Array of portfolio values (length = len(observations) + 1,
-            including initial value).
+        strategy: Strategy to evaluate.
+        market_config: Market the episode runs in.
+        agent_configs: Background agent population.
+        seed: Seed for prices, regimes and agents.
 
     Returns:
-        EpisodeMetrics for this episode.
+        Metrics of the episode.
     """
+    env = MultiAssetMarketEnv(
+        config=market_config, agent_configs=agent_configs, seed=seed
+    )
+    obs, info = env.reset(seed=seed)
     strategy.reset()
 
-    total_turnover = 0.0
-    prev_weights: NDArray[np.float64] | None = None
+    values = [float(info["portfolio_value"])]
+    weights = info["weights"]
+    turnover = 0.0
     num_trades = 0
+    done = False
+    while not done:
+        obs, _, terminated, truncated, info = env.step(strategy.get_weights(obs))
+        values.append(float(info["portfolio_value"]))
+        change = float(np.sum(np.abs(info["weights"] - weights)))
+        turnover += change
+        num_trades += change > _TRADE_THRESHOLD
+        weights = info["weights"]
+        done = terminated or truncated
 
-    for obs in observations:
-        weights = strategy.get_weights(obs)
-        if prev_weights is not None:
-            turnover = float(np.sum(np.abs(weights - prev_weights)))
-            total_turnover += turnover
-            if turnover > 0.01:
-                num_trades += 1
-        prev_weights = weights.copy()
-
-    step_returns = np.diff(portfolio_values) / np.where(
-        portfolio_values[:-1] > 0, portfolio_values[:-1], 1.0
-    )
-
+    portfolio_values = np.array(values)
     return compute_episode_metrics(
         portfolio_values=portfolio_values,
-        step_returns=step_returns,
+        step_returns=np.diff(portfolio_values) / portfolio_values[:-1],
         num_trades=num_trades,
-        turnover=total_turnover,
+        turnover=turnover,
     )
 
 
-# ---------------------------------------------------------------------------
-# Synthetic episode generator (for testing without full env)
-# ---------------------------------------------------------------------------
+def _run_job(
+    job: tuple[BaselineStrategy, StressScenario, list[int]],
+) -> list[dict[str, Any]]:
+    """Run one strategy in one scenario over all seeds."""
+    strategy, scenario, seeds = job
+    return [
+        {
+            "baseline": strategy.name,
+            "train_seed": strategy.train_seed,
+            "scenario": scenario.name,
+            "seed": seed,
+            **asdict(
+                run_episode(
+                    strategy, scenario.market_config, scenario.agent_configs, seed
+                )
+            ),
+        }
+        for seed in seeds
+    ]
 
 
-def generate_synthetic_episode(
-    num_steps: int = 1000,
-    num_assets: int = 5,
-    initial_value: float = 1_000_000.0,
-    drift: float = 0.0001,
-    volatility: float = 0.002,
-    seed: int = 42,
-) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]:
-    """Generate synthetic observations and portfolio values for testing.
+def _init_worker() -> None:
+    """Give each worker process a single torch thread."""
+    import torch
 
-    Creates realistic-looking market observations with proper price
-    histories and a random-walk portfolio value series.
+    import atsm.agents.zoo  # noqa: F401  (registers the agent types)
 
-    Args:
-        num_steps: Number of timesteps in the episode.
-        num_assets: Number of tradeable assets.
-        initial_value: Starting portfolio value.
-        drift: Per-step drift for GBM price simulation.
-        volatility: Per-step volatility for GBM price simulation.
-        seed: Random seed.
-
-    Returns:
-        Tuple of (observations, portfolio_values):
-            observations: List of 769-dim observation vectors.
-            portfolio_values: Array of length num_steps + 1.
-    """
-    from atsm.core.types import PER_ASSET_DIM, PER_ASSET_L2_BOOK, STUDENT_OBS_DIM
-
-    rng = np.random.default_rng(seed)
-    obs_dim = STUDENT_OBS_DIM
-
-    # Simulate asset prices via GBM
-    prices = np.zeros((num_steps + 1, num_assets), dtype=np.float64)
-    prices[0] = 100.0
-    for t in range(num_steps):
-        z = rng.standard_normal(num_assets)
-        prices[t + 1] = prices[t] * np.exp(
-            (drift - 0.5 * volatility**2) + volatility * z
-        )
-
-    # Simulate portfolio value (equal-weight tracking)
-    returns_per_step = np.mean(np.diff(prices, axis=0) / prices[:-1], axis=1)
-    portfolio_values = np.zeros(num_steps + 1, dtype=np.float64)
-    portfolio_values[0] = initial_value
-    for t in range(num_steps):
-        portfolio_values[t + 1] = portfolio_values[t] * (1.0 + returns_per_step[t])
-
-    # Build observations
-    observations: list[NDArray[np.float64]] = []
-    for t in range(num_steps):
-        obs = rng.standard_normal(obs_dim).astype(np.float64)
-        # Fill in price history for each asset
-        for i in range(num_assets):
-            offset = i * PER_ASSET_DIM + PER_ASSET_L2_BOOK
-            start = max(0, t + 1 - 50)
-            history = prices[start : t + 1, i]
-            # Pad with first price if not enough history
-            if len(history) < 50:
-                pad = np.full(50 - len(history), prices[0, i], dtype=np.float64)
-                history = np.concatenate([pad, history])
-            obs[offset : offset + 50] = history
-        observations.append(obs)
-
-    return observations, portfolio_values
+    torch.set_num_threads(1)
+    logging.getLogger("atsm").setLevel(logging.ERROR)
 
 
-# ---------------------------------------------------------------------------
-# Full evaluation pipeline
-# ---------------------------------------------------------------------------
-
-
-def evaluate_all_baselines(
-    baselines: list[BaselineStrategy] | None = None,
+def evaluate_strategies(
+    strategies: list[BaselineStrategy] | None = None,
     scenarios: list[StressScenario] | None = None,
     seeds: list[int] | None = None,
     num_steps: int = 1000,
+    normal_market: MarketConfig | None = None,
+    normal_agents: list[AgentConfig] | None = None,
+    workers: int = 1,
 ) -> pl.DataFrame:
-    """Run all baselines across normal + stress scenarios and return results.
-
-    For each (baseline, scenario, seed) triple, generates a synthetic
-    episode, runs the baseline, and collects metrics. Results are returned
-    as a polars DataFrame with one row per (baseline, scenario, seed).
-
-    In production, replace generate_synthetic_episode with real env rollouts.
+    """Evaluate strategies in the normal market and in every stress scenario.
 
     Args:
-        baselines: List of strategies. Defaults to get_all_baselines().
-        scenarios: List of stress scenarios. Defaults to get_all_stress_scenarios().
-        seeds: Evaluation seeds. Defaults to EVAL_SEEDS.
-        num_steps: Steps per synthetic episode.
+        strategies: Strategies to compare. Defaults to all baselines.
+        scenarios: Stress scenarios. Defaults to all of them.
+        seeds: Evaluation seeds. These must not overlap with the seeds used
+            for training episodes. Defaults to EVAL_SEEDS.
+        num_steps: Length of each episode.
+        normal_market: Market for the "normal" scenario.
+        normal_agents: Agent population for the "normal" scenario.
+        workers: Number of processes.
 
     Returns:
-        polars DataFrame with columns: baseline, scenario, seed,
-        sharpe, sortino, max_drawdown, total_return, win, turnover,
-        num_trades, final_portfolio_value.
+        One row per strategy, scenario and seed.
     """
-    if baselines is None:
-        baselines = get_all_baselines()
+    import atsm.agents.zoo  # noqa: F401  (registers the agent types)
+
+    if strategies is None:
+        strategies = get_all_baselines()
     if scenarios is None:
         scenarios = get_all_stress_scenarios()
     if seeds is None:
         seeds = EVAL_SEEDS
 
+    normal = StressScenario(
+        name="normal",
+        description="Market configuration of the experiment",
+        market_config=normal_market or MarketConfig(),
+        agent_configs=normal_agents or [],
+    )
+    markets = [
+        replace(s, market_config=replace(s.market_config, episode_length=num_steps))
+        for s in [normal, *scenarios]
+    ]
+    jobs = [(strategy, market, seeds) for market in markets for strategy in strategies]
+
     rows: list[dict[str, Any]] = []
 
-    # --- Normal scenario ---
-    for baseline in baselines:
-        for seed in seeds:
-            observations, portfolio_values = generate_synthetic_episode(
-                num_steps=num_steps, seed=seed,
+    def collect(results: Iterable[list[dict[str, Any]]]) -> None:
+        for i, result in enumerate(results, start=1):
+            rows.extend(result)
+            logger.info(
+                "[%d/%d] %s in %s",
+                i, len(jobs), result[0]["baseline"], result[0]["scenario"],
             )
-            metrics = run_baseline_episode(baseline, observations, portfolio_values)
 
-            rows.append({
-                "baseline": baseline.name,
-                "scenario": "normal",
-                "seed": seed,
-                **asdict(metrics),
-            })
+    if workers > 1:
+        with ProcessPoolExecutor(workers, initializer=_init_worker) as pool:
+            collect(pool.map(_run_job, jobs))
+    else:
+        collect(map(_run_job, jobs))
 
-        logger.debug("Evaluated %s on normal scenario", baseline.name)
-
-    # --- Stress scenarios ---
-    for scenario in scenarios:
-        for baseline in baselines:
-            for seed in seeds:
-                observations, portfolio_values = generate_synthetic_episode(
-                    num_steps=num_steps,
-                    volatility=max(scenario.market_config.volatilities),
-                    drift=scenario.market_config.drifts[0],
-                    seed=seed,
-                )
-                metrics = run_baseline_episode(baseline, observations, portfolio_values)
-
-                rows.append({
-                    "baseline": baseline.name,
-                    "scenario": scenario.name,
-                    "seed": seed,
-                    **asdict(metrics),
-                })
-
-        logger.debug("Evaluated all baselines on %s", scenario.name)
-
-    return pl.DataFrame(rows)
+    return pl.DataFrame(rows, schema_overrides={"train_seed": pl.Int64})
 
 
 def build_summary_table(results: pl.DataFrame) -> pl.DataFrame:
     """Aggregate per-episode results into mean/std summary per (baseline, scenario).
 
     Args:
-        results: Raw results DataFrame from evaluate_all_baselines.
+        results: Raw results DataFrame from evaluate_strategies.
 
     Returns:
         polars DataFrame with columns: baseline, scenario,
@@ -273,7 +213,7 @@ def build_robustness_table(results: pl.DataFrame) -> pl.DataFrame:
     """Compute robustness gap per baseline: (normal_sharpe - stress_sharpe) / |normal|.
 
     Args:
-        results: Raw results DataFrame from evaluate_all_baselines.
+        results: Raw results DataFrame from evaluate_strategies.
 
     Returns:
         polars DataFrame with columns: baseline, normal_sharpe_mean,
@@ -309,7 +249,7 @@ def build_head_to_head_table(results: pl.DataFrame) -> pl.DataFrame:
     Filters to normal scenario only and pivots for a clean paper table.
 
     Args:
-        results: Raw results DataFrame from evaluate_all_baselines.
+        results: Raw results DataFrame from evaluate_strategies.
 
     Returns:
         polars DataFrame with one row per baseline, columns for each metric.
@@ -327,3 +267,65 @@ def build_head_to_head_table(results: pl.DataFrame) -> pl.DataFrame:
         )
         .sort("sharpe", descending=True)
     )
+
+
+def compare_conditions(results: pl.DataFrame) -> pl.DataFrame:
+    """Test whether the learned teacher beats the other training conditions.
+
+    The unit of analysis is the training seed. Evaluation episodes of one
+    trained student are repeated measurements of the same model, so they are
+    averaged first; treating them as independent would overstate significance.
+
+    Args:
+        results: Raw results from evaluate_strategies.
+
+    Returns:
+        One row per comparison and market type. The p-value and confidence
+        interval are null when fewer than two training seeds are available.
+    """
+    schema = {
+        "comparison": pl.String,
+        "market": pl.String,
+        "train_seeds": pl.Int64,
+        "sharpe_diff": pl.Float64,
+        "ci_lower": pl.Float64,
+        "ci_upper": pl.Float64,
+        "p_value": pl.Float64,
+    }
+    per_run = (
+        results.filter(pl.col("train_seed").is_not_null())
+        .with_columns(
+            pl.when(pl.col("scenario") == "normal")
+            .then(pl.lit("normal"))
+            .otherwise(pl.lit("stress"))
+            .alias("market")
+        )
+        .group_by("baseline", "market", "train_seed")
+        .agg(pl.col("sharpe").mean())
+    )
+    teacher = per_run.filter(pl.col("baseline") == STUDENT_LABELS[TeacherType.PPO])
+
+    rows = []
+    for other in (TeacherType.NONE, TeacherType.RANDOM):
+        paired = teacher.join(
+            per_run.filter(pl.col("baseline") == STUDENT_LABELS[other]),
+            on=["market", "train_seed"],
+            suffix="_other",
+        )
+        for market in ("normal", "stress"):
+            pairs = paired.filter(pl.col("market") == market)
+            if pairs.is_empty():
+                continue
+            a = pairs["sharpe"].to_numpy()
+            b = pairs["sharpe_other"].to_numpy()
+            test = paired_ttest(a, b) if len(a) >= 2 else None
+            rows.append({
+                "comparison": f"ppo vs. {other.value}",
+                "market": market,
+                "train_seeds": len(a),
+                "sharpe_diff": float(np.mean(a - b)),
+                "ci_lower": test.ci_lower if test else None,
+                "ci_upper": test.ci_upper if test else None,
+                "p_value": test.p_value if test else None,
+            })
+    return pl.DataFrame(rows, schema=schema)

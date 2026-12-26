@@ -9,11 +9,34 @@ Source: PLAN Part 14, Steps 32-33
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
+import torch
 from numpy.typing import NDArray
+
+import atsm.agents.zoo  # noqa: F401  (registers the agent types)
+from atsm.agents.student.transformer import AssetTemporalTransformer
+from atsm.core.types import (
+    AgentConfig,
+    AgentType,
+    ExperimentConfig,
+    MarketConfig,
+    StudentConfig,
+    TeacherConfig,
+    TeacherType,
+)
+from atsm.evaluation.baselines import (
+    STUDENT_LABELS,
+    AllCash,
+    EqualWeight,
+    RandomWeight,
+    TrainedStudent,
+)
+from atsm.evaluation.runner import compare_conditions, run_episode
+from atsm.training.checkpointing import save_checkpoint
 
 
 # ===========================================================================
@@ -21,69 +44,123 @@ from numpy.typing import NDArray
 # ===========================================================================
 
 
-class TestSyntheticEpisode:
-    """generate_synthetic_episode produces valid data."""
+MARKET = MarketConfig(episode_length=40)
+AGENTS = [
+    AgentConfig(agent_type=AgentType.MARKET_MAKER, count=2),
+    AgentConfig(agent_type=AgentType.NOISE, count=2),
+]
 
-    def test_shapes(self) -> None:
-        """Observations and portfolio values have correct shapes."""
-        from atsm.evaluation.runner import generate_synthetic_episode
 
-        obs, values = generate_synthetic_episode(num_steps=100, seed=42)
-        assert len(obs) == 100
-        assert values.shape == (101,)  # num_steps + 1
-        assert obs[0].shape == (769,)
+class TestRunEpisode:
+    """run_episode lets a strategy trade in the live environment."""
 
-    def test_positive_prices(self) -> None:
-        """Portfolio values stay positive under normal conditions."""
-        from atsm.evaluation.runner import generate_synthetic_episode
+    def test_all_cash_earns_nothing(self) -> None:
+        """Holding cash leaves the portfolio value unchanged."""
+        metrics = run_episode(AllCash(), MARKET, AGENTS, seed=1)
+        assert metrics.total_return == 0.0
+        assert metrics.turnover == 0.0
+        assert metrics.num_trades == 0
 
-        _, values = generate_synthetic_episode(num_steps=500, seed=42)
-        assert np.all(values > 0)
+    def test_result_depends_on_strategy(self) -> None:
+        """Different strategies get different results in the same market."""
+        a = run_episode(EqualWeight(), MARKET, AGENTS, seed=1)
+        b = run_episode(RandomWeight(), MARKET, AGENTS, seed=1)
+        assert a.turnover > 0.0
+        assert a.total_return != b.total_return
 
     def test_reproducible(self) -> None:
-        """Same seed produces same results."""
-        from atsm.evaluation.runner import generate_synthetic_episode
-
-        obs1, val1 = generate_synthetic_episode(seed=42)
-        obs2, val2 = generate_synthetic_episode(seed=42)
-        np.testing.assert_array_equal(val1, val2)
-        np.testing.assert_array_equal(obs1[0], obs2[0])
+        """The same seed gives the same result."""
+        a = run_episode(EqualWeight(), MARKET, AGENTS, seed=7)
+        b = run_episode(EqualWeight(), MARKET, AGENTS, seed=7)
+        assert a == b
 
 
-class TestRunBaselineEpisode:
-    """run_baseline_episode produces valid EpisodeMetrics."""
+class TestTrainedStudent:
+    """TrainedStudent evaluates the policy stored in a checkpoint."""
 
-    def test_produces_metrics(self) -> None:
-        """Returns EpisodeMetrics with populated fields."""
-        from atsm.core.types import EpisodeMetrics
-        from atsm.evaluation.baselines import EqualWeight
-        from atsm.evaluation.runner import (
-            generate_synthetic_episode,
-            run_baseline_episode,
+    def test_checkpoint_round_trip(self, tmp_path: Path) -> None:
+        """Weights, teacher type and seed come from the checkpoint."""
+        config = ExperimentConfig(
+            seed=5,
+            student=StudentConfig(
+                hidden_dim=16, num_layers=1, num_heads=2, lstm_hidden=16
+            ),
+            teacher=TeacherConfig(type=TeacherType.RANDOM),
+        )
+        torch.manual_seed(0)
+        network = AssetTemporalTransformer.from_config(config.student)
+        path = tmp_path / "final.pt"
+        save_checkpoint(
+            path, 1, network, torch.optim.Adam(network.parameters()), config=config
         )
 
-        obs, values = generate_synthetic_episode(num_steps=100, seed=42)
-        strategy = EqualWeight()
-        metrics = run_baseline_episode(strategy, obs, values)
+        student = TrainedStudent.from_checkpoint(path)
+        assert student.name == "Student (random teacher)"
+        assert student.train_seed == 5
 
-        assert isinstance(metrics, EpisodeMetrics)
-        assert metrics.final_portfolio_value > 0
-        assert isinstance(metrics.sharpe, float)
-        assert isinstance(metrics.max_drawdown, float)
-        assert metrics.max_drawdown >= 0.0
+        obs = np.random.default_rng(0).standard_normal(769)
+        expected, _ = network.eval().get_mean_action(
+            torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
+        )
+        weights = student.get_weights(obs)
+        np.testing.assert_allclose(
+            weights, expected.detach().numpy()[0], atol=1e-6
+        )
+        # The LSTM state carries over until the episode is reset.
+        assert not np.allclose(student.get_weights(obs), weights, atol=1e-9)
+        student.reset()
+        np.testing.assert_allclose(student.get_weights(obs), weights)
 
 
-class TestEvaluateAllBaselines:
+class TestCompareConditions:
+    """compare_conditions tests across training seeds."""
+
+    @staticmethod
+    def _results(train_seeds: list[int]) -> pl.DataFrame:
+        effect = {
+            TeacherType.PPO: 1.0, TeacherType.NONE: 0.5, TeacherType.RANDOM: 0.0
+        }
+        return pl.DataFrame([
+            {
+                "baseline": STUDENT_LABELS[teacher],
+                "train_seed": train_seed,
+                "scenario": scenario,
+                "seed": seed,
+                "sharpe": value + 0.01 * train_seed * value + 0.1 * seed,
+            }
+            for teacher, value in effect.items()
+            for train_seed in train_seeds
+            for scenario in ("normal", "flash_crash", "high_fees")
+            for seed in range(10)
+        ])
+
+    def test_unit_is_training_seed(self) -> None:
+        """Evaluation episodes do not inflate the sample size."""
+        table = compare_conditions(self._results([1, 2, 3]))
+        assert table.height == 4
+        assert table["train_seeds"].to_list() == [3] * 4
+        row = table.row(0, named=True)
+        assert row["comparison"] == "ppo vs. none"
+        assert row["sharpe_diff"] == pytest.approx(0.51)
+        assert row["p_value"] < 0.05
+
+    def test_single_seed_has_no_p_value(self) -> None:
+        """One training seed gives a difference but no test."""
+        table = compare_conditions(self._results([1]))
+        assert table["p_value"].null_count() == table.height
+
+
+class TestEvaluateStrategies:
     """Full pipeline produces polars DataFrame."""
 
     def test_returns_dataframe(self) -> None:
-        """evaluate_all_baselines returns a polars DataFrame."""
+        """evaluate_strategies returns a polars DataFrame."""
         from atsm.evaluation.baselines import EqualWeight, AllCash
-        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.runner import evaluate_strategies
         from atsm.evaluation.stress import momentum_herding
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight(), AllCash()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight(), AllCash()],
             scenarios=[momentum_herding()],
             seeds=[42],
             num_steps=50,
@@ -99,15 +176,15 @@ class TestEvaluateAllBaselines:
     def test_correct_row_count(self) -> None:
         """Number of rows = baselines * (1 normal + n_scenarios) * seeds."""
         from atsm.evaluation.baselines import EqualWeight, AllCash, BuyAndHold
-        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.runner import evaluate_strategies
         from atsm.evaluation.stress import flash_crash, high_fees
 
         baselines = [EqualWeight(), AllCash(), BuyAndHold()]
         scenarios = [flash_crash(), high_fees()]
         seeds = [42, 123]
 
-        results = evaluate_all_baselines(
-            baselines=baselines,
+        results = evaluate_strategies(
+            strategies=baselines,
             scenarios=scenarios,
             seeds=seeds,
             num_steps=50,
@@ -120,11 +197,11 @@ class TestEvaluateAllBaselines:
     def test_scenarios_present(self) -> None:
         """Both 'normal' and stress scenario names appear."""
         from atsm.evaluation.baselines import EqualWeight
-        from atsm.evaluation.runner import evaluate_all_baselines
+        from atsm.evaluation.runner import evaluate_strategies
         from atsm.evaluation.stress import flash_crash
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight()],
             scenarios=[flash_crash()],
             seeds=[42],
             num_steps=50,
@@ -143,12 +220,12 @@ class TestBuildSummaryTable:
         from atsm.evaluation.baselines import EqualWeight, AllCash
         from atsm.evaluation.runner import (
             build_summary_table,
-            evaluate_all_baselines,
+            evaluate_strategies,
         )
         from atsm.evaluation.stress import high_fees
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight(), AllCash()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight(), AllCash()],
             scenarios=[high_fees()],
             seeds=[42, 123],
             num_steps=50,
@@ -165,12 +242,12 @@ class TestBuildSummaryTable:
         from atsm.evaluation.baselines import EqualWeight, AllCash
         from atsm.evaluation.runner import (
             build_summary_table,
-            evaluate_all_baselines,
+            evaluate_strategies,
         )
         from atsm.evaluation.stress import high_fees
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight(), AllCash()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight(), AllCash()],
             scenarios=[high_fees()],
             seeds=[42, 123, 456],
             num_steps=50,
@@ -190,12 +267,12 @@ class TestBuildRobustnessTable:
         from atsm.evaluation.baselines import EqualWeight, AllCash
         from atsm.evaluation.runner import (
             build_robustness_table,
-            evaluate_all_baselines,
+            evaluate_strategies,
         )
         from atsm.evaluation.stress import crisis_regime
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight(), AllCash()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight(), AllCash()],
             scenarios=[crisis_regime()],
             seeds=[42],
             num_steps=50,
@@ -215,12 +292,12 @@ class TestBuildHeadToHead:
         from atsm.evaluation.baselines import EqualWeight, AllCash
         from atsm.evaluation.runner import (
             build_head_to_head_table,
-            evaluate_all_baselines,
+            evaluate_strategies,
         )
         from atsm.evaluation.stress import high_fees
 
-        results = evaluate_all_baselines(
-            baselines=[EqualWeight(), AllCash()],
+        results = evaluate_strategies(
+            strategies=[EqualWeight(), AllCash()],
             scenarios=[high_fees()],
             seeds=[42],
             num_steps=50,
@@ -418,9 +495,9 @@ class TestCompareGroups:
 class TestBayesianComparison:
     """Bayesian posterior comparison with PyMC."""
 
-    @pytest.mark.slow
     def test_clearly_different_groups(self) -> None:
         """Clearly different groups -> P(A>B) near 1.0."""
+        pytest.importorskip("pymc")
         from atsm.evaluation.statistical import bayesian_comparison
 
         rng = np.random.default_rng(42)
@@ -434,9 +511,9 @@ class TestBayesianComparison:
         assert result.hdi_lower > 0  # HDI should not contain 0
         assert result.num_samples > 0
 
-    @pytest.mark.slow
     def test_similar_groups(self) -> None:
         """Similar groups -> P(A>B) near 0.5."""
+        pytest.importorskip("pymc")
         from atsm.evaluation.statistical import bayesian_comparison
 
         rng = np.random.default_rng(42)
@@ -448,9 +525,9 @@ class TestBayesianComparison:
         assert 0.2 < result.prob_a_greater < 0.8  # uncertain
         assert result.prob_in_rope > 0.1  # difference likely in ROPE
 
-    @pytest.mark.slow
     def test_rope_probability(self) -> None:
         """ROPE probability computed correctly."""
+        pytest.importorskip("pymc")
         from atsm.evaluation.statistical import bayesian_comparison
 
         rng = np.random.default_rng(42)

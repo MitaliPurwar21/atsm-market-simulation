@@ -1,8 +1,8 @@
 """Baseline strategies for evaluation comparison.
 
-Implements 15 portfolio allocation strategies ranging from classical
-(buy-and-hold, risk parity) to RL placeholders (no-teacher, random-teacher)
-and simple rule-based approaches (trend-following, vol-targeting).
+Implements classical allocation strategies (buy-and-hold, risk parity), simple
+rule-based approaches (trend-following, vol-targeting) and a wrapper that
+evaluates a trained student from its checkpoint.
 
 Each baseline implements BaselineStrategy and returns portfolio weights
 of shape (num_assets + 1,) summing to 1.0 with all values >= 0.
@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 import numpy as np
+import torch
 from numpy.typing import NDArray
 
 from atsm.core.constants import MAX_SINGLE_ASSET_WEIGHT, MIN_CASH_WEIGHT
-from atsm.core.types import PER_ASSET_DIM, PER_ASSET_L2_BOOK
+from atsm.core.types import PER_ASSET_DIM, PER_ASSET_L2_BOOK, TeacherType
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +79,10 @@ class BaselineStrategy(ABC):
         num_assets: Number of tradeable assets (excluding cash).
         _action_dim: Total weight dimensions (num_assets + 1 for cash).
         rng: Per-strategy random number generator.
+        train_seed: Training seed of learned strategies, otherwise None.
     """
+
+    train_seed: int | None = None
 
     def __init__(self, num_assets: int = 5, seed: int = 42) -> None:
         """Initialize the baseline strategy.
@@ -118,27 +123,34 @@ class BaselineStrategy(ABC):
 
 
 class BuyAndHold(BaselineStrategy):
-    """Equal allocation at start, never rebalance.
+    """Equal allocation at the start, never rebalanced.
 
-    Sets weights to 1/(num_assets+1) on the first call and returns
-    the same weights for every subsequent call within the episode.
+    The environment trades towards the returned weights at every step, so
+    holding means letting the target weights drift with prices. Returning
+    constant weights would rebalance and be identical to EqualWeight.
     """
 
     def __init__(self, num_assets: int = 5, seed: int = 42) -> None:
         super().__init__(num_assets, seed)
-        self._weights: NDArray[np.float64] | None = None
+        self._start_prices: NDArray[np.float64] | None = None
 
     def get_weights(
         self, observation: NDArray[np.float64]
     ) -> NDArray[np.float64]:
-        """Return fixed equal weights set on first call."""
-        if self._weights is None:
-            self._weights = np.ones(self._action_dim, dtype=np.float64) / self._action_dim
-        return self._weights.copy()
+        """Return the initial equal allocation, drifted with prices."""
+        prices = np.array([
+            _extract_price_history(observation, i)[-1]
+            for i in range(self.num_assets)
+        ])
+        if self._start_prices is None:
+            self._start_prices = prices
+        holdings = np.ones(self._action_dim, dtype=np.float64)
+        holdings[:-1] = prices / self._start_prices
+        return _normalize_weights(holdings)
 
     def reset(self) -> None:
-        """Reset to trigger re-initialization on next get_weights."""
-        self._weights = None
+        """Forget the entry prices."""
+        self._start_prices = None
 
 
 class EqualWeight(BaselineStrategy):
@@ -353,90 +365,89 @@ class AllCash(BaselineStrategy):
 
 
 # ===========================================================================
-# RL Baselines (placeholders that can wrap a trained network)
+# Trained student
 # ===========================================================================
 
 
-class _RLBaselinePlaceholder(BaselineStrategy):
-    """Base class for RL baseline placeholders.
+STUDENT_LABELS: dict[TeacherType, str] = {
+    TeacherType.PPO: "Student (learned teacher)",
+    TeacherType.BAYESIAN: "Student (Bayesian teacher)",
+    TeacherType.RANDOM: "Student (random teacher)",
+    TeacherType.NONE: "Student (no teacher)",
+}
 
-    When no network is provided, returns equal-weight allocation.
-    Subclasses represent different training regimes for comparison.
+
+class TrainedStudent(BaselineStrategy):
+    """Student policy loaded from a training checkpoint.
+
+    Acts with the mean of its Dirichlet policy, so results do not depend on
+    action sampling. The LSTM state carries over between steps and is cleared
+    at the start of each episode.
 
     Attributes:
-        _network: Optional trained network for inference.
-        _variant: Description of this RL training variant.
+        name: Label of the training condition, e.g. "Student (no teacher)".
+        train_seed: Seed the student was trained with.
     """
 
     def __init__(
-        self,
-        num_assets: int = 5,
-        seed: int = 42,
-        network: object | None = None,
+        self, network: torch.nn.Module, name: str, train_seed: int
     ) -> None:
-        """Initialize RL baseline placeholder.
+        """Wrap a trained network.
 
         Args:
-            num_assets: Number of assets.
-            seed: Random seed.
-            network: Optional trained network. If None, uses equal weight.
+            network: Trained AssetTemporalTransformer.
+            name: Label used in result tables.
+            train_seed: Seed the student was trained with.
         """
-        super().__init__(num_assets, seed)
-        self._network = network
+        super().__init__(network.num_assets, train_seed)
+        self._network = network.eval()
+        self._name = name
+        self.train_seed = train_seed
+        self._lstm_state: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @classmethod
+    def from_checkpoint(cls, path: str | Path) -> TrainedStudent:
+        """Load a student from a checkpoint written by scripts/train.py.
+
+        The network size, teacher type and seed are read from the config
+        stored in the checkpoint. Only load checkpoints you trust: they are
+        unpickled.
+
+        Args:
+            path: Checkpoint file.
+
+        Returns:
+            The trained student.
+        """
+        from atsm.agents.student.transformer import AssetTemporalTransformer
+
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        config = checkpoint["config"]
+        network = AssetTemporalTransformer.from_config(
+            config.student, config.market.num_assets
+        )
+        network.load_state_dict(checkpoint["student_state_dict"])
+        return cls(network, STUDENT_LABELS[config.teacher.type], config.seed)
+
+    @property
+    def name(self) -> str:
+        """Label of the training condition."""
+        return self._name
 
     def get_weights(
         self, observation: NDArray[np.float64]
     ) -> NDArray[np.float64]:
-        """Return network inference output, or equal weights if no network."""
-        if self._network is None:
-            return np.ones(self._action_dim, dtype=np.float64) / self._action_dim
-
-        # Run inference through the trained network
-        import torch
-        obs_tensor = torch.tensor(
-            observation, dtype=torch.float32
-        ).unsqueeze(0)
+        """Return the mean action of the policy."""
+        obs = torch.as_tensor(observation, dtype=torch.float32).unsqueeze(0)
         with torch.no_grad():
-            action, _, _, _, _ = self._network.get_action_and_value(obs_tensor)
-        weights = action.cpu().numpy().squeeze(0)
-        # Ensure valid weights
-        weights = np.clip(weights, 0.0, None)
-        total = weights.sum()
-        if total < 1e-12:
-            return np.ones(self._action_dim, dtype=np.float64) / self._action_dim
-        return weights / total
+            weights, self._lstm_state = self._network.get_mean_action(
+                obs, self._lstm_state
+            )
+        return _normalize_weights(weights.squeeze(0).numpy().astype(np.float64))
 
-
-class NoTeacherStudent(_RLBaselinePlaceholder):
-    """Student trained without any teacher (standard PPO baseline)."""
-
-    @property
-    def name(self) -> str:
-        return "NoTeacherStudent"
-
-
-class RandomTeacherStudent(_RLBaselinePlaceholder):
-    """Student trained with random teacher configurations."""
-
-    @property
-    def name(self) -> str:
-        return "RandomTeacherStudent"
-
-
-class ParamOnlyTeacher(_RLBaselinePlaceholder):
-    """Student trained with teacher controlling only continuous params."""
-
-    @property
-    def name(self) -> str:
-        return "ParamOnlyTeacher"
-
-
-class NoiseOnlyTeacher(_RLBaselinePlaceholder):
-    """Student trained with teacher only adjusting noise/volatility."""
-
-    @property
-    def name(self) -> str:
-        return "NoiseOnlyTeacher"
+    def reset(self) -> None:
+        """Clear the LSTM state."""
+        self._lstm_state = None
 
 
 # ===========================================================================
@@ -543,14 +554,14 @@ def get_all_baselines(
     num_assets: int = 5,
     seed: int = 42,
 ) -> list[BaselineStrategy]:
-    """Return all 15 baseline strategy instances.
+    """Return all baseline strategies.
 
     Args:
         num_assets: Number of assets (excluding cash).
         seed: Base random seed (incremented per strategy for diversity).
 
     Returns:
-        List of 15 BaselineStrategy instances.
+        List of BaselineStrategy instances.
     """
     return [
         BuyAndHold(num_assets, seed),
@@ -561,10 +572,6 @@ def get_all_baselines(
         MomentumBaseline(num_assets, seed),
         MeanReversionBaseline(num_assets, seed),
         AllCash(num_assets, seed),
-        NoTeacherStudent(num_assets, seed),
-        RandomTeacherStudent(num_assets, seed + 1),
-        ParamOnlyTeacher(num_assets, seed + 2),
-        NoiseOnlyTeacher(num_assets, seed + 3),
         RandomWeight(num_assets, seed),
         VolatilityTargeting(num_assets, seed),
         TrendFollowing(num_assets, seed),

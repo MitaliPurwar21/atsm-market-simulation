@@ -15,7 +15,12 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from atsm.core.types import EpisodeMetrics, MarketConfig, AgentConfig
+from atsm.core.types import (
+    PER_ASSET_L2_BOOK,
+    AgentConfig,
+    EpisodeMetrics,
+    MarketConfig,
+)
 
 
 # ===========================================================================
@@ -336,11 +341,11 @@ class TestBaselines:
         return obs
 
     def test_all_baselines_exist(self) -> None:
-        """get_all_baselines returns 15 strategies."""
+        """get_all_baselines returns the 11 rule-based strategies."""
         from atsm.evaluation.baselines import get_all_baselines
 
         baselines = get_all_baselines()
-        assert len(baselines) >= 15
+        assert len(baselines) == 11
 
     def test_all_baselines_produce_valid_weights(
         self, observation: NDArray[np.float64]
@@ -362,15 +367,19 @@ class TestBaselines:
                 f"{baseline.name}: negative weights {weights}"
             )
 
-    def test_buy_and_hold_stable(self, observation: NDArray[np.float64]) -> None:
-        """BuyAndHold returns same weights on repeated calls."""
+    def test_buy_and_hold_drifts(self, observation: NDArray[np.float64]) -> None:
+        """BuyAndHold starts equal and then follows prices."""
         from atsm.evaluation.baselines import BuyAndHold
 
         bh = BuyAndHold()
         bh.reset()
-        w1 = bh.get_weights(observation)
-        w2 = bh.get_weights(observation)
-        np.testing.assert_array_almost_equal(w1, w2)
+        np.testing.assert_allclose(bh.get_weights(observation), 1 / 6)
+
+        moved = observation.copy()
+        moved[PER_ASSET_L2_BOOK + 49] *= 2.0  # latest price of asset 0
+        np.testing.assert_allclose(
+            bh.get_weights(moved), np.array([2, 1, 1, 1, 1, 1]) / 7
+        )
 
     def test_all_cash_is_all_cash(self, observation: NDArray[np.float64]) -> None:
         """AllCash puts everything in cash."""

@@ -392,10 +392,9 @@ def bayesian_comparison(
         BayesianResult with posterior probabilities and HDI.
     """
     try:
-        import arviz as az
         import pymc as pm
     except ImportError:
-        logger.warning("PyMC/ArviZ not installed; returning default BayesianResult")
+        logger.warning("PyMC not installed; returning default BayesianResult")
         return BayesianResult()
 
     # Paired model: model the differences directly
@@ -405,7 +404,7 @@ def bayesian_comparison(
     if diff_std_obs < 1e-12:
         diff_std_obs = 1.0
 
-    with pm.Model() as model:
+    with pm.Model():
         # Priors on the difference distribution
         mu_diff = pm.Normal("mu_diff", mu=diff_mean_obs, sigma=diff_std_obs * 2)
         sigma_diff = pm.HalfNormal("sigma_diff", sigma=diff_std_obs * 2)
@@ -428,11 +427,12 @@ def bayesian_comparison(
     prob_a_greater = float(np.mean(diff_samples > 0))
     mean_diff = float(np.mean(diff_samples))
 
-    # HDI (94% by default in ArviZ)
-    hdi = az.hdi(trace, var_names=["mu_diff"], hdi_prob=0.94)
-    hdi_vals = hdi["mu_diff"].values
-    hdi_lower = float(hdi_vals[0])
-    hdi_upper = float(hdi_vals[1])
+    # 94% HDI: the narrowest interval containing 94% of the samples
+    ordered = np.sort(diff_samples)
+    width = int(np.ceil(0.94 * len(ordered)))
+    start = int(np.argmin(ordered[width - 1:] - ordered[: len(ordered) - width + 1]))
+    hdi_lower = float(ordered[start])
+    hdi_upper = float(ordered[start + width - 1])
 
     # ROPE probability
     prob_in_rope = float(np.mean((diff_samples >= rope[0]) & (diff_samples <= rope[1])))
