@@ -1,0 +1,92 @@
+# GPU training on Zaratan (NVIDIA A100, 40 GB), full-length episodes.
+#
+# The three conditions share this file: select one with --teacher.
+# The number of parallel markets is set in scripts/zaratan/train.sbatch.
+name: atsm-zaratan
+seed: 42
+wandb_project: ""                 # set a project name to log to Weights & Biases
+tags: [zaratan, gpu]
+
+market:
+  num_assets: 5
+  episode_length: 2500
+  tick_size: 0.01
+  fee_rate: 0.001
+  initial_prices: [100.0, 100.0, 100.0, 100.0, 100.0]
+  initial_cash: 1000000.0
+  drifts: [0.0001, 0.00008, 0.00012, 0.00009, 0.00011]
+  volatilities: [0.002, 0.0018, 0.0022, 0.0025, 0.0015]
+  regime:
+    initial: bull
+
+student:
+  hidden_dim: 256
+  num_layers: 4
+  num_heads: 8
+  dim_ff: 1024
+  lstm_hidden: 256
+  dropout: 0.0
+  lr: 0.00025
+  turnover_penalty: 0.001
+  drawdown_penalty: 0.5
+  drawdown_threshold: 0.08
+  dsr_eta: 0.005
+  imitation_pretrain: true
+  imitation_lr: 0.0002
+  imitation_epochs: 300
+  imitation_batch_size: 1024
+  max_single_asset_weight: 0.30
+  min_cash_weight: 0.05
+
+teacher:
+  type: ppo
+  warmup_sharpe_threshold: 0.0
+  warmup_max_iters: 500
+  improvement_weight: 0.5
+  difficulty_weight: 0.3
+  diversity_weight: 0.2
+  zpd_target_base: 0.2
+  zpd_target_slope: 0.3
+  zpd_sigma: 0.25
+  lr: 0.0002
+  entropy_coeff: 0.05
+  burn_in_iterations: 100
+  collapse_entropy_threshold: 0.3
+  collapse_patience: 300
+  initial_random_configs: 200
+
+# Agent population of the "normal" evaluation market. During training the
+# learned and random teachers choose the population themselves; the
+# no-teacher condition uses two market makers and three noise traders.
+agents:
+  - {agent_type: market_maker, count: 3}
+  - {agent_type: momentum, count: 3}
+  - {agent_type: mean_reversion, count: 2}
+  - {agent_type: manipulator, count: 1}
+  - {agent_type: noise, count: 4}
+  - {agent_type: institutional, count: 2}
+
+ppo:
+  lr: 0.00025
+  clip_eps: 0.2
+  entropy_coeff: 0.005
+  value_coeff: 0.5
+  gae_lambda: 0.95
+  gamma: 0.997
+  num_minibatches: 16
+  update_epochs: 4
+  max_grad_norm: 0.5
+  rollout_length: 2500
+  target_kl: null
+  seq_len: 128
+
+training:
+  outer_iterations: 1000
+
+# Training episodes use seeds from the run seed (42 to 1024) upwards, one per
+# iteration. Evaluation seeds start at one million so they never overlap.
+evaluation:
+  seeds: [1000001, 1000002, 1000003, 1000004, 1000005,
+          1000006, 1000007, 1000008, 1000009, 1000010,
+          1000011, 1000012, 1000013, 1000014, 1000015,
+          1000016, 1000017, 1000018, 1000019, 1000020]

@@ -9,6 +9,7 @@ Source: PLAN Part 14, Steps 35-37
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -138,22 +139,25 @@ class TestConfigLoader:
         assert config.training.total_student_steps == 200
         assert config.student.hidden_dim == 32
 
-    def test_load_hpc_config(self) -> None:
-        """HPC config has scaled-up parameters."""
+    def test_load_training_configs(self) -> None:
+        """Laptop and cluster configs load with consistent settings."""
         from atsm.configs.loader import load_config
 
-        config = load_config("configs/hpc_full.yaml")
-        assert config.name == "atsm-hpc-full"
-        assert config.training.total_student_steps == 75_000_000
-        # outer_iterations is a runtime-tunable training budget (reduced
-        # to 1000 for smoke-run chain validation after job 6738341);
-        # lower bound guards against accidental zero / negative values.
-        assert config.training.outer_iterations >= 1000
-        assert config.student.hidden_dim == 256
-        assert config.ppo.num_minibatches == 16
-        assert config.ppo.update_epochs == 4
-        assert config.ppo.rollout_length == 2500
-        assert len(config.evaluation.seeds) == 30
+        for name in ("mac", "zaratan"):
+            config = load_config(f"configs/{name}.yaml")
+            assert config.name == f"atsm-{name}"
+            assert config.student.hidden_dim == 256
+            assert config.ppo.rollout_length == config.market.episode_length
+            assert sum(agent.count for agent in config.agents) == 15
+
+    def test_evaluation_seeds_are_held_out(self) -> None:
+        """Evaluation seeds never coincide with training episode seeds."""
+        from atsm.configs.loader import load_config
+
+        for name in ("mac", "zaratan"):
+            config = load_config(f"configs/{name}.yaml")
+            last_training_seed = 1024 + 30_000  # highest run seed + iterations
+            assert min(config.evaluation.seeds) > last_training_seed
 
     def test_missing_config_raises(self) -> None:
         """FileNotFoundError for missing config."""
@@ -184,23 +188,11 @@ class TestConfigLoader:
         smoke = load_config("configs/smoke.yaml")
         assert smoke.teacher.type == TeacherType.RANDOM
 
-    def test_ablation_configs_load(self) -> None:
-        """Ablation configs load without error."""
-        from atsm.configs.loader import load_config
-        from atsm.core.types import TeacherType
-
-        no_teacher = load_config("configs/ablation_no_teacher.yaml")
-        assert no_teacher.teacher.type == TeacherType.NONE
-
-        random_teacher = load_config("configs/ablation_random_teacher.yaml")
-        assert random_teacher.teacher.type == TeacherType.RANDOM
-
     def test_ppo_target_kl_nullable(self) -> None:
-        """PPO target_kl is nullable; hpc_full disables early-stop for GPU util."""
+        """target_kl can be null, which disables early stopping."""
         from atsm.configs.loader import load_config
 
-        # hpc_full: target_kl disabled (2026-04-16 — see configs/hpc_full.yaml note 6)
-        config = load_config("configs/hpc_full.yaml")
+        config = load_config("configs/zaratan.yaml")
         assert config.ppo.target_kl is None
 
         # A config with target_kl set still loads as a float
@@ -241,29 +233,16 @@ class TestEvaluateScript:
         assert hasattr(eval_module, "main")
 
 
-class TestHPCScripts:
-    """HPC SLURM scripts exist and are valid bash."""
+class TestClusterScripts:
+    """Zaratan scripts are valid and free of user-specific settings."""
 
-    def test_slurm_scripts_exist(self) -> None:
-        """All SLURM scripts exist."""
-        base = Path("scripts/hpc")
-        assert (base / "train_full.sbatch").exists()
-        assert (base / "train_ablations.sbatch").exists()
-        assert (base / "evaluate.sbatch").exists()
-        assert (base / "setup_env.sh").exists()
-
-    def test_slurm_scripts_have_account(self) -> None:
-        """SLURM scripts reference correct account."""
-        for script in Path("scripts/hpc").glob("*.sbatch"):
-            content = script.read_text()
-            assert "torch_pr_932_general" in content, (
-                f"{script.name} missing SLURM account"
-            )
-
-    def test_slurm_scripts_reference_scratch(self) -> None:
-        """SLURM scripts use /scratch/ig2671/."""
-        for script in Path("scripts/hpc").glob("*.sbatch"):
-            content = script.read_text()
-            assert "/scratch/ig2671/" in content, (
-                f"{script.name} missing scratch path"
-            )
+    @pytest.mark.parametrize(
+        "name", ["setup_env.sh", "smoke.sbatch", "train.sbatch", "evaluate.sbatch"]
+    )
+    def test_script_is_valid(self, name: str) -> None:
+        """Each script parses as bash and hard-codes no account or path."""
+        script = Path("scripts/zaratan") / name
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        content = script.read_text()
+        assert "#SBATCH --account" not in content
+        assert "/scratch/" not in content

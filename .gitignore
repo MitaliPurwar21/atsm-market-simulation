@@ -45,6 +45,14 @@ wandb/
 *.pt
 *.pth
 
+.pip_cache/
+
+# Training output
+checkpoints/
+zoo_checkpoints/
+results/
+logs/
+
 # Logs
 *.log
 
