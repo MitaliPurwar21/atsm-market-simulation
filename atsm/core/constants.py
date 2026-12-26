@@ -154,7 +154,7 @@ VOLATILITY_SCALE_MAX: float = 3.0
 # Minimum population constraints
 # Source: PLAN Part 6, lines 555-556
 MIN_TOTAL_AGENTS: int = 3
-MIN_MARKET_MAKERS: int = 1  # unless specifically testing liquidity withdrawal
+MIN_MARKET_MAKERS: int = 5  # one per asset
 
 # ===========================================================================
 # Teacher Reward — Zone of Proximal Development

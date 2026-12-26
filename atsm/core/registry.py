@@ -18,10 +18,11 @@ Source: PLAN Part 4, lines 249-252
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 from atsm.core.interfaces import BaseAgent
-from atsm.core.types import AgentConfig, AgentID
+from atsm.core.types import AgentConfig, AgentID, AgentType
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,36 @@ def create_agent(
     )
 
 
+def ensure_market_makers(
+    agent_configs: list[AgentConfig], num_assets: int
+) -> list[AgentConfig]:
+    """Raise the market maker count to at least one per asset.
+
+    An empty population stays empty.
+
+    Args:
+        agent_configs: Requested agent population.
+        num_assets: Number of assets that need a market maker.
+
+    Returns:
+        New list with at least num_assets market makers.
+    """
+    if not agent_configs:
+        return []
+    configs = list(agent_configs)
+    missing = num_assets - sum(
+        c.count for c in configs if c.agent_type == AgentType.MARKET_MAKER
+    )
+    if missing <= 0:
+        return configs
+    for i, config in enumerate(configs):
+        if config.agent_type == AgentType.MARKET_MAKER:
+            configs[i] = replace(config, count=config.count + missing)
+            return configs
+    maker = AgentConfig(agent_type=AgentType.MARKET_MAKER, count=missing)
+    return [maker, *configs]
+
+
 def create_population(
     agent_configs: list[AgentConfig],
     base_seed: int = 42,
@@ -125,6 +156,7 @@ def create_population(
     """
     agents: list[BaseAgent] = []
     agent_id_counter = 0
+    market_makers = 0
 
     for config in agent_configs:
         name = config.agent_type.value
@@ -138,8 +170,13 @@ def create_population(
 
         for instance_idx in range(config.count):
             seed = base_seed + agent_id_counter
-            # Round-robin asset assignment across available assets
-            asset_id = agent_id_counter % num_assets
+            # Round-robin asset assignment. Market makers have their own count,
+            # so that the first num_assets of them cover every asset.
+            if config.agent_type == AgentType.MARKET_MAKER:
+                asset_id = market_makers % num_assets
+                market_makers += 1
+            else:
+                asset_id = agent_id_counter % num_assets
 
             if use_rl:
                 from atsm.agents.zoo.rl_wrapper import RLZooAgent

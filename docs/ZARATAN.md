@@ -4,6 +4,11 @@
 Maryland's high-performance computing cluster. The scripts request one NVIDIA
 A100 (40 GB) per run.
 
+> **GPU training is currently disabled.** The GPU market has not been updated with
+> the corrections made to the CPU market (market makers that quote around the
+> fundamental price, fill tracking, order expiry) and arranges some observations
+> differently. `train.py --gpu-env` stops with an error until both versions match.
+
 ## Setup
 
 Access requires membership in an allocation held by a faculty member. Log in from

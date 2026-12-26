@@ -225,7 +225,7 @@ class TestFullMarketIntegration:
     def test_correct_agent_count(
         self, full_market_env: MultiAssetMarketEnv
     ) -> None:
-        """Verify total agent count matches config (2+2+2+1+3+1 = 11)."""
+        """Agent count matches the config, with one market maker per asset."""
         env = full_market_env
         env.reset(seed=42)
-        assert len(env._zoo_agents) == 11
+        assert len(env._zoo_agents) == 5 + 2 + 2 + 1 + 3 + 1

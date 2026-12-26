@@ -37,7 +37,7 @@ market:
   - 0.00011
   episode_length: 100
   fee_rate: 0.001
-  initial_cash: 1000000.0
+  initial_cash: 10000.0
   initial_prices:
   - 100.0
   - 100.0

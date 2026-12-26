@@ -77,8 +77,8 @@ class TestMarketEnvSmokeTest:
         obs, info = env.reset(seed=42)
 
         # Start fully in cash
-        assert info["portfolio_value"] == pytest.approx(1_000_000.0)
-        assert info["cash"] == pytest.approx(1_000_000.0)
+        assert info["portfolio_value"] == pytest.approx(10_000.0)
+        assert info["cash"] == pytest.approx(10_000.0)
         assert np.all(info["positions"] == 0.0)
 
     def test_observation_space_matches(self, env: MultiAssetMarketEnv) -> None:

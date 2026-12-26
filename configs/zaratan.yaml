@@ -13,7 +13,7 @@ market:
   tick_size: 0.01
   fee_rate: 0.001
   initial_prices: [100.0, 100.0, 100.0, 100.0, 100.0]
-  initial_cash: 1000000.0
+  initial_cash: 10000.0
   drifts: [0.0001, 0.00008, 0.00012, 0.00009, 0.00011]
   volatilities: [0.002, 0.0018, 0.0022, 0.0025, 0.0015]
   regime:
@@ -55,11 +55,10 @@ teacher:
   collapse_patience: 300
   initial_random_configs: 200
 
-# Agent population of the "normal" evaluation market. During training the
-# learned and random teachers choose the population themselves; the
-# no-teacher condition uses two market makers and three noise traders.
+# Agent population of the base market. All conditions warm up in this market,
+# the no-teacher condition stays in it, and it is the "normal" evaluation market.
 agents:
-  - {agent_type: market_maker, count: 3}
+  - {agent_type: market_maker, count: 5}
   - {agent_type: momentum, count: 3}
   - {agent_type: mean_reversion, count: 2}
   - {agent_type: manipulator, count: 1}

@@ -48,6 +48,7 @@ wandb/
 .pip_cache/
 
 # Training output
+archive/
 checkpoints/
 zoo_checkpoints/
 results/

@@ -109,6 +109,11 @@ def main() -> None:
         help="Override training.outer_iterations",
     )
     args = parser.parse_args()
+    if args.gpu_env:
+        parser.error(
+            "the GPU market does not yet match the corrected CPU market "
+            "(see docs/ZARATAN.md)"
+        )
 
     # Setup logging
     logging.basicConfig(
@@ -385,6 +390,7 @@ def main() -> None:
         teacher_network=teacher_network,
         bo_teacher=bo_teacher,
         base_config=config.market,
+        base_agents=config.agents,
         student_ppo_config=config.ppo,
         outer_iterations=config.training.outer_iterations,
         device=device,

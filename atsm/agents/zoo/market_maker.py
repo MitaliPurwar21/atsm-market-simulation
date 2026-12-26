@@ -93,6 +93,24 @@ class MarketMakerAgent(BaseZooAgent):
         # Source: PLAN Part 4, line 265
         self.gamma = self.params.base_gamma * (1.0 + self.aggressiveness)
 
+        # Fundamental price to quote around, set by the environment each step
+        self._reference_price: float | None = None
+
+    def set_reference_price(self, price: float) -> None:
+        """Set the fundamental price that quotes are centred on.
+
+        Quoting around the book's own mid-price would leave the traded price
+        without any link to the fundamental price.
+
+        Args:
+            price: Current fundamental price of the traded asset.
+        """
+        self._reference_price = price
+
+    def _on_reset(self) -> None:
+        """Forget the reference price of the previous episode."""
+        self._reference_price = None
+
     def _compute_orders(self) -> list[Order]:
         """Compute bid and ask quotes using Avellaneda-Stoikov model.
 
@@ -104,7 +122,11 @@ class MarketMakerAgent(BaseZooAgent):
 
         Source: PLAN Part 4, lines 257-264
         """
-        mid = self._get_mid()
+        mid = (
+            self._reference_price
+            if self._reference_price is not None
+            else self._get_mid()
+        )
         prices = self._get_price_history(length=50)
         sigma = self._compute_rolling_volatility(prices, window=20)
 

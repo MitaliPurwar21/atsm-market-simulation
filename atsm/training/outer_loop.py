@@ -32,8 +32,8 @@ from atsm.agents.teacher.config_validator import (
     get_easy_config,
     validate_teacher_config,
 )
-from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
 from atsm.agents.teacher.curriculum_embedder import CurriculumEmbedder
+from atsm.agents.teacher.ppo_teacher import PPOTeacherNetwork
 from atsm.agents.teacher.reward import TeacherRewardCalculator
 from atsm.core.constants import (
     BLEND_INCREMENT,
@@ -41,6 +41,7 @@ from atsm.core.constants import (
     WARMUP_SHARPE_THRESHOLD,
 )
 from atsm.core.types import (
+    AgentConfig,
     AgentType,
     MarketConfig,
     PPOConfig,
@@ -164,6 +165,7 @@ def train_outer_loop(
     teacher_network: PPOTeacherNetwork | None = None,
     bo_teacher: BOTeacher | None = None,
     base_config: MarketConfig | None = None,
+    base_agents: list[AgentConfig] | None = None,
     student_ppo_config: PPOConfig | None = None,
     teacher_ppo_config: PPOConfig | None = None,
     outer_iterations: int = 5000,
@@ -197,6 +199,8 @@ def train_outer_loop(
         trained_zoo_networks: Optional dict mapping AgentType to trained
             ZooRLNetwork. Passed to MultiAssetMarketEnv for RL zoo agents.
         base_config: Base market config for defaults.
+        base_agents: Agent population of the base market. Defaults to the
+            small population of get_easy_config.
         student_ppo_config: PPO config for student updates.
         teacher_ppo_config: PPO config for teacher updates.
         outer_iterations: Number of outer loop iterations.
@@ -302,7 +306,12 @@ def train_outer_loop(
         "warmup_complete": [],
     }
 
-    easy_config, easy_agents = get_easy_config()
+    # All conditions warm up in the same base market. Without a teacher,
+    # training simply stays there.
+    if base_agents is not None:
+        easy_config, easy_agents = base_config, base_agents
+    else:
+        easy_config, easy_agents = get_easy_config()
 
     # LRU cache for GPU envs keyed on num_agents. Empty until first iter.
     # Only used when use_gpu_env is True; CPU path allocates per-iter as before.

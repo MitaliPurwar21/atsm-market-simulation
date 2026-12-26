@@ -18,7 +18,7 @@ market:
   tick_size: 0.01
   fee_rate: 0.001
   initial_prices: [100.0, 100.0, 100.0, 100.0, 100.0]
-  initial_cash: 1000000.0
+  initial_cash: 10000.0
   drifts: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001]
   volatilities: [0.002, 0.002, 0.002, 0.002, 0.002]
 

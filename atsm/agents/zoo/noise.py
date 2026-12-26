@@ -25,6 +25,11 @@ from atsm.core.types import (
 )
 
 
+# Oldest orders are withdrawn beyond this number. Without a limit, stale orders
+# pile up and pin the price when the fundamental price moves away.
+_MAX_RESTING_ORDERS: int = 5
+
+
 @register_agent("noise")
 class NoiseTrader(BaseZooAgent):
     """Random noise trader providing background liquidity.
@@ -142,12 +147,14 @@ class NoiseTrader(BaseZooAgent):
 
         Source: PLAN Part 4, line 306
         """
-        if self._cancel_this_step and self._outstanding_orders:
-            self._cancel_this_step = False
-            oldest = self._outstanding_orders.popleft()
-            return [oldest]
+        keep = _MAX_RESTING_ORDERS
+        if self._cancel_this_step:
+            keep = min(keep, len(self._outstanding_orders) - 1)
         self._cancel_this_step = False
-        return []
+        expired: list[int] = []
+        while self._outstanding_orders and len(self._outstanding_orders) > keep:
+            expired.append(self._outstanding_orders.popleft())
+        return expired
 
     def _make_random_limit(self, side: OrderSide) -> Order:
         """Create a random LIMIT order.

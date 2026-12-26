@@ -45,7 +45,8 @@ from atsm.core.constants import (
     OPPONENT_ROLLING_WINDOW,
     TURNOVER_PENALTY_LAMBDA,
 )
-from atsm.core.registry import create_population
+from atsm.agents.zoo.market_maker import MarketMakerAgent
+from atsm.core.registry import create_population, ensure_market_makers
 from atsm.core.types import (
     AgentConfig,
     MarketConfig,
@@ -97,7 +98,9 @@ class MultiAssetMarketEnv(gym.Env):
         """
         super().__init__()
         self.config = config
-        self._agent_configs = agent_configs or []
+        self._agent_configs = ensure_market_makers(
+            agent_configs or [], config.num_assets
+        )
         self._base_seed = seed
         self._trained_zoo_networks = trained_zoo_networks
 
@@ -318,6 +321,8 @@ class MultiAssetMarketEnv(gym.Env):
             agent_asset_id = getattr(agent, "asset_id", 0)
             zoo_obs_for_agent = self._build_zoo_observation(agent_asset_id, agent=agent)
             agent.observe(zoo_obs_for_agent)
+            if isinstance(agent, MarketMakerAgent):
+                agent.set_reference_price(float(new_prices[agent_asset_id]))
 
             # Cancel orders first
             cancel_ids = agent.cancel_orders()
@@ -331,16 +336,12 @@ class MultiAssetMarketEnv(gym.Env):
                 if 0 <= order.asset_id < self._num_assets:
                     trades = self._order_books[order.asset_id].submit_order(order)
                     all_trades.extend(trades)
-                    # Feed fills back to zoo agent for inventory tracking
-                    for trade in trades:
-                        if trade.buyer_agent_id == agent.agent_id:
-                            agent.inventory += trade.quantity
-                        elif trade.seller_agent_id == agent.agent_id:
-                            agent.inventory -= trade.quantity
+                    self._record_agent_fills(trades)
 
         # --- Step 5: Student action -> limit orders ---
         student_trades = self._execute_student_action(action, new_prices)
         all_trades.extend(student_trades)
+        self._record_agent_fills(student_trades)
 
         # --- Step 6: Update portfolio value ---
         mid_prices = self._get_mid_prices(new_prices)
@@ -374,6 +375,21 @@ class MultiAssetMarketEnv(gym.Env):
             agent.update(reward=0.0, done=terminated or truncated)
 
         return obs, reward, terminated, truncated, info
+
+    def _record_agent_fills(self, trades: list[Trade]) -> None:
+        """Update the inventory of both sides of each trade.
+
+        Resting orders are filled while another agent acts, so the owner of the
+        resting order has to be informed as well as the agent that submitted.
+        """
+        agents = {a.agent_id: a for a in self._zoo_agents}
+        for trade in trades:
+            buyer = agents.get(trade.buyer_agent_id)
+            seller = agents.get(trade.seller_agent_id)
+            if buyer is not None:
+                buyer.inventory += trade.quantity
+            if seller is not None:
+                seller.inventory -= trade.quantity
 
     def close(self) -> None:
         """Clean up resources."""
@@ -886,5 +902,6 @@ class MultiAssetMarketEnv(gym.Env):
             "positions": self._positions.copy(),
             "regime": self._price_process.get_regime().name,
             "num_trades": len(trades),
+            "mid_prices": self._price_history[-1].copy(),
             "fundamental_prices": self._price_process.get_prices(),
         }

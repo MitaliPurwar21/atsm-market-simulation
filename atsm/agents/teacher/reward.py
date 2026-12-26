@@ -277,14 +277,14 @@ class TeacherRewardCalculator:
         rolling_sharpe = sharpe_after
 
         # --- Component 2: Difficulty Signal (Gaussian ZPD) ---
-        # Direct ZPD: target = student's current ability + margin
-        # This keeps difficulty always just ahead of where the student actually is,
-        # regardless of training_progress (time). Falls back to progress-based
-        # target during burn-in when history window is not yet full.
+        # Target = student's recent average Sharpe minus a margin: the preferred
+        # market is one where the student does somewhat worse than usual. A
+        # target above the average would reward easier markets. Falls back to a
+        # progress-based target until the history window is full.
         # Source: PLAN Part 6, lines 568-574
         zpd_margin = self._zpd_target_base + self._zpd_target_slope * training_progress
         if len(self._sharpe_history) >= 20:
-            target = rolling_sharpe + zpd_margin
+            target = rolling_sharpe - zpd_margin
         else:
             # Burn-in: not enough history, use original progress-based target
             target = zpd_margin

@@ -148,7 +148,7 @@ class TestConfigLoader:
             assert config.name == f"atsm-{name}"
             assert config.student.hidden_dim == 256
             assert config.ppo.rollout_length == config.market.episode_length
-            assert sum(agent.count for agent in config.agents) == 15
+            assert sum(agent.count for agent in config.agents) == 17
 
     def test_evaluation_seeds_are_held_out(self) -> None:
         """Evaluation seeds never coincide with training episode seeds."""

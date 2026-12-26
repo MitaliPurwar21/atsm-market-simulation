@@ -205,7 +205,7 @@ class MarketConfig:
     initial_prices: list[float] = field(
         default_factory=lambda: [100.0, 100.0, 100.0, 100.0, 100.0]
     )
-    initial_cash: float = 1_000_000.0
+    initial_cash: float = 10_000.0  # small relative to the order books
     drifts: list[float] = field(
         default_factory=lambda: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001]
     )
@@ -248,7 +248,7 @@ class MarketMakerParams:
     """
 
     base_gamma: float = 0.1
-    max_inventory: int = 100
+    max_inventory: int = 10000
     kappa: float = 1.5
 
 
