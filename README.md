@@ -115,10 +115,9 @@ described above.
 
 ## Acknowledgments
 
-The market simulator, agents and training algorithm were written by Ishan Gupta
-and Adarsh Tiwari in the
-[original ATSM repository](https://github.com/heyy-ishan/Adversial-teacher-student-Market-Simulation)
-(NYU, Spring 2026).
+This project builds on the simulator, agents and training algorithm of an
+[earlier course project](https://github.com/heyy-ishan/Adversial-teacher-student-Market-Simulation)
+at NYU (Spring 2026), of which Adarsh Tiwari was a co-author.
 
 ## License
 
