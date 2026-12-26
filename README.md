@@ -12,15 +12,10 @@ market or randomly chosen markets.
 | 2 | Agent population | Market makers, momentum, mean-reversion, institutional, noise and manipulative traders, all rule-based. |
 | 1 | Market | Five correlated assets with limit order books, bull/bear/crisis regimes and shocks. One CPU implementation and one that runs many markets in parallel on a GPU. |
 
-## Origin
+Developed by Mitali Purwar and Adarsh Tiwari, building on an earlier course
+project (see [Acknowledgments](#acknowledgments)).
 
-This repository is a fork of
-[heyy-ishan/Adversial-teacher-student-Market-Simulation](https://github.com/heyy-ishan/Adversial-teacher-student-Market-Simulation),
-a course project by Ishan Gupta, Adarsh Tiwari, Arman Samayam and Sanvi Jagtap
-(DS-GA 3001 Reinforcement Learning, NYU, Spring 2026). The market simulator, the
-agents and the training algorithm are their work.
-
-Changes in this fork, maintained by Mitali Purwar:
+## What this version adds
 
 - The evaluation runs every strategy in the live market. Previously, portfolio
   values came from a synthetic series that did not depend on the strategy, so
@@ -117,6 +112,12 @@ described above.
 | `configs` | Experiment configurations |
 | `scripts` | Training, evaluation and figures; `scripts/zaratan` for the cluster |
 | `docs` | Cluster guide, design decisions, and records of the original project in `docs/history` |
+
+## Acknowledgments
+
+The market simulator, agents and training algorithm come from the
+[original ATSM project](https://github.com/heyy-ishan/Adversial-teacher-student-Market-Simulation)
+by Ishan Gupta, Adarsh Tiwari, Arman Samayam and Sanvi Jagtap (NYU, Spring 2026).
 
 ## License
 
