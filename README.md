@@ -85,15 +85,22 @@ Sharpe ratios. The nine stress scenarios are averaged.
 | Student, no teacher | 1.04 | -0.02 |
 | Student, learned teacher | 0.46 | -0.13 |
 
-- The learned teacher did not improve the student in these runs. With a single
-  training seed, the ranking of the three conditions is not conclusive.
-- No student beat the equal-weight portfolio in the normal market.
-- The trained students barely react to the market. In a test episode, their
-  target weights were practically constant over 400 steps, so the conditions
-  mainly differ in which fixed portfolio the student settled on. A likely cause
-  is that observations are not normalized: returns of about 0.001, prices of
-  about 100 and values above 1,000 enter the network together. This has to be
-  resolved before the teachers can be compared.
+These numbers do not show which teacher is better, for three reasons:
+
+- **Price impact dominates the normal market.** A strategy with a capital of one
+  million moves the shallow order books by buying. The first asset stays flat
+  when the strategy holds cash, but rises by 90 percent on average when it buys
+  the equal-weight portfolio, even with zero drift. With a capital of 10,000 this
+  disappears and the Sharpe ratio of equal weight falls from 1.95 to 0.44 (means
+  of five episodes). The ranking therefore largely reflects how strongly a
+  strategy pushes up this asset.
+- **The students stopped using their inputs.** The policies trained with the
+  learned teacher and without a teacher were constant, and their value estimates
+  did not respond to the market either. In short tests, this happened within the
+  first ten PPO iterations on raw observations and did not happen on normalized
+  observations. The network now normalizes its inputs; the runs above were made
+  before this change.
+- There is only one training seed.
 
 Tables for all strategies are in `docs/results/laptop-seed42`. Reproduce them with
 `python scripts/evaluate.py --config configs/mac.yaml --checkpoints checkpoints --num-seeds 10`.
