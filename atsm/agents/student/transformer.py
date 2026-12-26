@@ -17,7 +17,85 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from atsm.core.types import StudentConfig
+from atsm.core.types import (
+    PER_ASSET_DIM,
+    PER_ASSET_L2_BOOK,
+    PER_ASSET_PRICE_HISTORY,
+    PER_ASSET_RETURNS,
+    PER_ASSET_VOLUME_HISTORY,
+    StudentConfig,
+)
+
+
+def _signed_log(x: torch.Tensor) -> torch.Tensor:
+    """Compress large magnitudes while keeping the sign."""
+    return torch.sign(x) * torch.log1p(x.abs())
+
+
+def normalize_observation(obs: torch.Tensor, num_assets: int = 5) -> torch.Tensor:
+    """Bring all observation features to a comparable scale.
+
+    Raw features range from returns of about 0.001 to book depths above 1,000.
+    Prices are expressed relative to the asset's latest mid-price, volumes are
+    log-compressed and returns are scaled up. The transformation is fixed, so
+    it is identical in training and evaluation.
+
+    Args:
+        obs: Raw observations, shape (batch, 769).
+        num_assets: Number of tradeable assets.
+
+    Returns:
+        Normalized observations of the same shape.
+    """
+    split = num_assets * PER_ASSET_DIM
+    assets = obs[:, :split].reshape(-1, num_assets, PER_ASSET_DIM)
+    book, prices, volumes, returns = assets.split(
+        [
+            PER_ASSET_L2_BOOK,
+            PER_ASSET_PRICE_HISTORY,
+            PER_ASSET_VOLUME_HISTORY,
+            PER_ASSET_RETURNS,
+        ],
+        dim=-1,
+    )
+    mid = prices[..., -1:].clamp(min=1e-6)
+
+    def relative(price: torch.Tensor) -> torch.Tensor:
+        return ((price / mid - 1.0) * 20.0).clamp(-5.0, 5.0)
+
+    book_prices = book[..., 0::2]
+    # Empty book levels have price zero; map them to "at the mid-price".
+    book_prices = torch.where(
+        book_prices > 0, relative(book_prices), torch.zeros_like(book_prices)
+    )
+    book_volumes = torch.log1p(book[..., 1::2].clamp(min=0.0)) / 3.0
+    normalized_assets = torch.cat(
+        [
+            torch.stack([book_prices, book_volumes], dim=-1).flatten(-2),
+            relative(prices),
+            torch.log1p(volumes.clamp(min=0.0)) / 3.0,
+            (returns * 100.0).clamp(-5.0, 5.0),
+        ],
+        dim=-1,
+    ).reshape(-1, split)
+
+    # Global features, see MultiAssetMarketEnv._build_global_observation
+    g = obs[:, split:]
+    normalized_global = torch.cat(
+        [
+            g[:, :4],  # episode progress, regime
+            g[:, 4:5] * 1000.0,  # fee rate
+            g[:, 5:15],  # correlations
+            ((g[:, 15:16] - 1.0) * 20.0).clamp(-5.0, 5.0),  # portfolio value
+            g[:, 16:17],  # cash fraction
+            _signed_log(g[:, 17:22]),  # spreads
+            (g[:, 22:23] * 100.0).clamp(-5.0, 5.0),  # volatility
+            _signed_log(g[:, 23:25]) / 5.0,  # book depth
+            _signed_log(g[:, 25:]),  # opponent features
+        ],
+        dim=1,
+    )
+    return torch.cat([normalized_assets, normalized_global], dim=1)
 
 
 class TransformerBlock(nn.Module):
@@ -105,6 +183,7 @@ class AssetTemporalTransformer(nn.Module):
         lstm_hidden: int = 128,
         action_dim: int = 6,
         dropout: float = 0.1,
+        normalize_observations: bool = True,
     ) -> None:
         """Initialize the student network.
 
@@ -119,8 +198,10 @@ class AssetTemporalTransformer(nn.Module):
             lstm_hidden: LSTM hidden state dimension (128).
             action_dim: Output dimension for portfolio weights (6).
             dropout: Dropout rate (0.1).
+            normalize_observations: Scale raw observations before the network.
         """
         super().__init__()
+        self.normalize_observations = normalize_observations
         self.num_assets = num_assets
         self.per_asset_dim = per_asset_dim
         self.global_dim = global_dim
@@ -202,6 +283,7 @@ class AssetTemporalTransformer(nn.Module):
             dim_ff=config.dim_ff or config.hidden_dim * 4,
             lstm_hidden=config.lstm_hidden,
             dropout=config.dropout,
+            normalize_observations=config.normalize_observations,
         )
 
     def forward(
@@ -227,6 +309,8 @@ class AssetTemporalTransformer(nn.Module):
                 new_lstm_state: tuple of (h, c)
         """
         batch_size = obs.shape[0]
+        if self.normalize_observations:
+            obs = normalize_observation(obs, self.num_assets)
 
         # Split observation into per-asset blocks + global block
         # Per-asset: obs[:, i*148:(i+1)*148] for i in 0..4

@@ -423,6 +423,9 @@ class TrainedStudent(BaselineStrategy):
 
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         config = checkpoint["config"]
+        # Checkpoints from before the option existed were trained on raw inputs.
+        if "normalize_observations" not in vars(config.student):
+            config.student.normalize_observations = False
         network = AssetTemporalTransformer.from_config(
             config.student, config.market.num_assets
         )

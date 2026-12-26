@@ -404,6 +404,7 @@ class StudentConfig:
         imitation_batch_size: Batch size for imitation pre-training.
         max_single_asset_weight: Per-stock diversification cap.
         min_cash_weight: Minimum cash allocation.
+        normalize_observations: Scale raw observations before the network.
     """
 
     hidden_dim: int = 128
@@ -412,6 +413,7 @@ class StudentConfig:
     dim_ff: int | None = None  # FFN dimension; None = 4x hidden_dim
     lstm_hidden: int = 128
     dropout: float = 0.1
+    normalize_observations: bool = True
     lr: float = 3e-4
     turnover_penalty: float = 0.001
     drawdown_penalty: float = 0.5
