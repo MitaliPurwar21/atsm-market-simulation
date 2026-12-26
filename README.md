@@ -73,21 +73,30 @@ For GPU training, see [docs/ZARATAN.md](docs/ZARATAN.md).
 
 ## Results
 
-No results have been produced with the corrected evaluation yet.
+First laptop runs: 1,000 iterations per condition, one training seed (42),
+evaluated on ten held-out episodes of 1,000 steps per market. Values are mean
+Sharpe ratios. The nine stress scenarios are averaged.
 
-The original project reported the following Sharpe ratios, averaged over the last
-100 training iterations (CPU, one seed):
-
-| Condition | 1,000 iterations | 5,000 iterations |
+| Strategy | Normal market | Stress scenarios |
 |---|---|---|
-| Learned teacher | +0.597 | +1.154 |
-| No teacher | +0.453 | +0.609 |
-| Random teacher | -0.237 | -0.171 |
+| Buy and hold | 3.03 | -0.04 |
+| Equal weight | 1.53 | -0.10 |
+| Student, random teacher | 1.33 | -0.11 |
+| Student, no teacher | 1.04 | -0.02 |
+| Student, learned teacher | 0.46 | -0.13 |
 
-These are training scores. Each condition was measured in its own markets, and
-the learned teacher chose the markets it was measured in. They therefore do not
-show which student is better; that requires the evaluation on identical markets
-described above.
+- The learned teacher did not improve the student in these runs. With a single
+  training seed, the ranking of the three conditions is not conclusive.
+- No student beat the equal-weight portfolio in the normal market.
+- The trained students barely react to the market. In a test episode, their
+  target weights were practically constant over 400 steps, so the conditions
+  mainly differ in which fixed portfolio the student settled on. A likely cause
+  is that observations are not normalized: returns of about 0.001, prices of
+  about 100 and values above 1,000 enter the network together. This has to be
+  resolved before the teachers can be compared.
+
+Tables for all strategies are in `docs/results/laptop-seed42`. Reproduce them with
+`python scripts/evaluate.py --config configs/mac.yaml --checkpoints checkpoints --num-seeds 10`.
 
 ## Limitations
 
