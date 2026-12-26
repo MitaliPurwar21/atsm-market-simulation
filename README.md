@@ -29,7 +29,9 @@ project (see [Acknowledgments](#acknowledgments)).
   unit of analysis, and evaluation seeds are separate from training seeds.
 - Checkpoints are written atomically and include the teacher's configuration
   embedding, so that a resumed run continues with the same teacher inputs.
-- Training runs on a laptop CPU or on UMD's Zaratan cluster.
+- Traded prices follow the fundamental price, and strategies are small enough not
+  to move the market with their own orders.
+- Training runs on a laptop CPU. Scripts for UMD's Zaratan cluster are prepared.
 
 ## Installation
 
@@ -53,10 +55,11 @@ Check the installation with a run of a few minutes:
 python scripts/train.py --config configs/smoke_test.yaml --device cpu
 ```
 
-Train the three conditions on a laptop. The script can be interrupted and
+Check the market, then train the three conditions on a laptop. The script can be interrupted and
 started again; it continues from the latest checkpoint.
 
 ```bash
+python scripts/check_market.py --config configs/mac.yaml
 bash scripts/run_mac.sh
 SEEDS="42 123 456" ITERATIONS=1000 bash scripts/run_mac.sh
 ```
@@ -71,51 +74,54 @@ python scripts/visualize.py --results results --runs checkpoints
 
 For GPU training, see [docs/ZARATAN.md](docs/ZARATAN.md).
 
+## Market validation
+
+`scripts/check_market.py` tests the simulator before any training. Results of the
+current market (five episodes of 1,000 steps):
+
+| Check | Result |
+|---|---|
+| Traded prices follow the fundamental price | Mean gap of 0.3 to 0.8 percent on all assets, including a permanent crisis |
+| Equal weight loses money in a permanent crisis | -11.7 percent on average |
+| Buying barely moves prices without drift | 0.05 percent or less |
+| Holding cash earns exactly zero | Yes |
+
+A simple rule that invests only in bull regimes reaches a Sharpe ratio of 1.06,
+compared with 0.20 for equal weight (twelve episodes). The observations therefore
+contain information that a student can use.
+
 ## Results
 
-First laptop runs: 1,000 iterations per condition, one training seed (42),
-evaluated on ten held-out episodes of 1,000 steps per market. Values are mean
-Sharpe ratios. The nine stress scenarios are averaged.
+No results are available for the current market yet.
 
-| Strategy | Normal market | Stress scenarios |
-|---|---|---|
-| Buy and hold | 3.03 | -0.04 |
-| Equal weight | 1.53 | -0.10 |
-| Student, random teacher | 1.33 | -0.11 |
-| Student, no teacher | 1.04 | -0.02 |
-| Student, learned teacher | 0.46 | -0.13 |
+The first laptop runs, in `docs/results/laptop-seed42` (commit 5aa2ab2), are kept
+for reference but do not say which teacher is better. They led to the following
+corrections:
 
-These numbers do not show which teacher is better, for three reasons:
-
-- **Price impact dominates the normal market.** A strategy with a capital of one
-  million moves the shallow order books by buying. The first asset stays flat
-  when the strategy holds cash, but rises by 90 percent on average when it buys
-  the equal-weight portfolio, even with zero drift. With a capital of 10,000 this
-  disappears and the Sharpe ratio of equal weight falls from 1.95 to 0.44 (means
-  of five episodes). The ranking therefore largely reflects how strongly a
-  strategy pushes up this asset.
-- **The students stopped using their inputs.** The policies trained with the
-  learned teacher and without a teacher were constant, and their value estimates
-  did not respond to the market either. In short tests, this happened within the
-  first ten PPO iterations on raw observations and did not happen on normalized
-  observations. The network now normalizes its inputs; the runs above were made
-  before this change.
-- There is only one training seed.
-
-Tables for all strategies are in `docs/results/laptop-seed42`. Reproduce them with
-`python scripts/evaluate.py --config configs/mac.yaml --checkpoints checkpoints --num-seeds 10`.
+- **Price impact.** With a capital of one million, strategies moved the order books
+  by buying. One asset rose by 90 percent on average when a strategy bought an
+  equal-weight portfolio, even with zero drift. The ranking largely reflected how
+  strongly a strategy pushed up this asset. The capital is now 10,000.
+- **Prices without a link to fundamentals.** Market makers quoted around the book's
+  own mid-price, and two assets had no market maker.
+- **Students that ignored their inputs.** Two of three policies were constant.
+  Observations are now normalized.
+- **Different starting conditions.** The no-teacher condition trained with a smaller
+  agent population than the others.
 
 ## Limitations
 
-- Prices of assets with a market maker follow the order flow of the agents and
-  can move far from the fundamental price process, by 30 percent or more within
-  500 steps in test episodes. Results describe this simulator, not real markets.
-- Order books are shallow relative to the student's capital of one million.
-  Building an equal-weight portfolio takes several hundred steps.
-- During training, the no-teacher condition uses a small fixed population of two
-  market makers and three noise traders.
+- In extreme agent populations chosen by a teacher, the traded price of single
+  assets can still deviate by several percent from the fundamental price (up to 6
+  percent on average over an episode in 24 random markets).
+- Frequent trading is cheap: a strategy with random weights trades 30 times as much
+  as equal weight without a lower Sharpe ratio, because its limit orders often meet
+  favorably priced orders.
+- The improvement term of the teacher reward still grows when a market is easy, not
+  only when the student gets better.
 - Sharpe ratios vary strongly between episodes, so conclusions need several
   training seeds.
+- The GPU market has not been updated with these corrections and is disabled.
 
 ## Repository layout
 
