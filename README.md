@@ -8,7 +8,7 @@ market or randomly chosen markets.
 | Layer | Component | Role |
 |---|---|---|
 | 4 | Teacher | Chooses 27 market parameters per episode (agent counts, volatility, correlations, regime, shocks). Rewarded for markets slightly beyond the student's current ability. |
-| 3 | Student | Transformer and LSTM policy (4.0 million parameters) that allocates capital across five assets and cash. Trained with PPO on a differential Sharpe ratio reward. |
+| 3 | Student | Transformer and LSTM policy (4.0 million parameters) that allocates capital across five assets and cash. Trained by gradient ascent on the Sharpe ratio of its episodes. |
 | 2 | Agent population | Market makers, momentum, mean-reversion, institutional, noise and manipulative traders, all rule-based. |
 | 1 | Market | Five correlated assets with limit order books, bull/bear/crisis regimes and shocks. One CPU implementation and one that runs many markets in parallel on a GPU. |
 
@@ -31,7 +31,34 @@ project (see [Acknowledgments](#acknowledgments)).
   embedding, so that a resumed run continues with the same teacher inputs.
 - Traded prices follow the fundamental price, and strategies are small enough not
   to move the market with their own orders.
+- The student is trained directly on the Sharpe ratio instead of with PPO, and the
+  teacher's reward measures the student's progress on fixed reference markets
+  (see [Method](#method)).
 - Training runs on a laptop CPU. Scripts for UMD's Zaratan cluster are prepared.
+
+## Method
+
+**Student.** The student's capital is too small to move prices, so the return of any
+portfolio at the same prices is known. The Sharpe ratio of an episode is therefore a
+differentiable function of the student's weights and is maximized by gradient ascent,
+following Moody and Saffell (2001), "Learning to Trade via Direct Reinforcement".
+Weight limits and fees are part of the calculation. Each update averages the newest
+episode and three of the last 32, because updates from single episodes were unstable.
+Returns are taken from the fundamental price; the evaluation uses traded prices.
+
+**Teacher.** The teacher is trained with PPO. It is rewarded for the student's
+progress, for markets slightly beyond the student's ability, and for variety.
+Progress is the change of the student's Sharpe ratio on eight fixed episodes of the
+base market. In the markets the teacher selects, the Sharpe ratio would also rise
+when the teacher picks easier ones.
+
+**Conditions.** All conditions start with the same warm-up in the base market. It ends
+when the student's Sharpe ratio on the reference episodes exceeds that of equal
+weight by 0.3. Training then continues with the learned teacher, with random markets,
+or in the base market. Base market episodes start in a regime drawn from the
+long-run shares of the regimes (47 percent bull, 40 percent bear, 13 percent crisis).
+
+Training, reference and evaluation episodes use separate seeds.
 
 ## Installation
 
@@ -61,7 +88,7 @@ started again; it continues from the latest checkpoint.
 ```bash
 python scripts/check_market.py --config configs/mac.yaml
 bash scripts/run_mac.sh
-SEEDS="42 123 456" ITERATIONS=1000 bash scripts/run_mac.sh
+SEEDS="42 123 456" ITERATIONS=600 bash scripts/run_mac.sh
 ```
 
 Compare the trained students with eleven baselines in the normal market and nine
@@ -92,21 +119,29 @@ contain information that a student can use.
 
 ## Results
 
-One student was trained without a teacher in the current market (1,000 iterations,
-seed 42) and evaluated on 20 held-out episodes of 1,000 steps:
+The three conditions are being trained with the current method. Results will be added
+here.
+
+An earlier student, trained with PPO and without a teacher (1,000 iterations, seed 42),
+did not beat equal weight on 20 held-out episodes of 1,000 steps:
 
 | Strategy | Sharpe ratio | Return | Maximum drawdown |
 |---|---|---|---|
 | Rule that invests only in bull regimes | 1.16 | 9.6 % | 1.7 % |
 | Equal weight | 0.44 | 3.8 % | 6.3 % |
 | Buy and hold | 0.42 | 3.7 % | 6.4 % |
-| Student, no teacher | 0.41 | 4.1 % | 5.4 % |
+| Student trained with PPO, no teacher | 0.41 | 4.1 % | 5.4 % |
 
-The student does not beat equal weight (difference -0.03, 95 % confidence interval
--0.11 to 0.05). It varies its weights over time, but holds a similar share of cash
-in bull and bear regimes, although the regime is part of its observation. Training
-Sharpe ratios did not improve between the first and the last iterations. The
-teacher conditions will be trained once the student learns to use this signal.
+It held a similar share of cash in bull and bear regimes, although the regime is part
+of its observation. This led to the following changes:
+
+- **Direct training instead of PPO.** PPO has to find the effect of small random weight
+  changes in the noise of market returns.
+- **Mixed starting regimes.** Every episode used to start in a bull market, and about
+  40 percent of the episodes contained no other regime.
+- **Hidden portfolio state.** The student no longer sees its own cash share. It had
+  learned to repeat its last allocation instead of reacting to the market.
+
 Data: `docs/results/no-teacher-seed42`.
 
 The first laptop runs, in `docs/results/laptop-seed42` (commit 5aa2ab2), are kept
@@ -132,8 +167,10 @@ corrections:
 - Frequent trading is cheap: a strategy with random weights trades 30 times as much
   as equal weight without a lower Sharpe ratio, because its limit orders often meet
   favorably priced orders.
-- The improvement term of the teacher reward still grows when a market is easy, not
-  only when the student gets better.
+- The regime is part of the observation, so the student does not have to infer it from
+  prices. A simple rule with the same information is a strong baseline.
+- The teacher receives one noisy reward per episode and is updated rarely, so it may
+  need more training than the student.
 - Sharpe ratios vary strongly between episodes, so conclusions need several
   training seeds.
 - The GPU market has not been updated with these corrections and is disabled.
@@ -144,7 +181,7 @@ corrections:
 |---|---|
 | `atsm/envs` | Order books, price process, CPU and GPU market environments |
 | `atsm/agents` | Agent population, student and teacher |
-| `atsm/training` | PPO, imitation learning, teacher-student loop, checkpoints |
+| `atsm/training` | Direct training, PPO, imitation learning, teacher-student loop, checkpoints |
 | `atsm/evaluation` | Metrics, baselines, stress scenarios, statistical tests |
 | `configs` | Experiment configurations |
 | `scripts` | Training, evaluation and figures; `scripts/zaratan` for the cluster |

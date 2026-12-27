@@ -31,7 +31,7 @@ student:
   drawdown_penalty: 0.5
   drawdown_threshold: 0.08
   dsr_eta: 0.005
-  imitation_pretrain: true
+  imitation_pretrain: false     # direct training does not need a warm start
   imitation_lr: 0.0002
   imitation_epochs: 300
   imitation_batch_size: 1024
@@ -40,7 +40,7 @@ student:
 
 teacher:
   type: ppo
-  warmup_sharpe_threshold: 0.0
+  warmup_sharpe_threshold: 0.3  # lead over equal weight on the reference market
   warmup_max_iters: 500
   improvement_weight: 0.5
   difficulty_weight: 0.3

@@ -176,6 +176,17 @@ class TestTeacherReward:
         )
         assert info["raw_improvement"] >= 0.0
 
+    def test_reference_improvement_replaces_training_sharpe(self) -> None:
+        """Progress on fixed markets counts, not the Sharpe ratio in easy ones."""
+        calc = TeacherRewardCalculator(burn_in_iterations=0)
+        _, info = calc.compute(
+            student_episode_sharpe=3.0,
+            config_vector=np.random.randn(27),
+            training_progress=0.0,
+            reference_improvement=-0.2,
+        )
+        assert info["raw_improvement"] == -0.2
+
     def test_diversity_penalizes_repetition(self) -> None:
         """Repeating the same config should reduce diversity."""
         calc = TeacherRewardCalculator(burn_in_iterations=0)

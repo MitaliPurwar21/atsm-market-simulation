@@ -379,6 +379,19 @@ class PPOAgent:
 
                         lstm_state: tuple[torch.Tensor, torch.Tensor] | None = (c_h, c_c)
 
+                        if hasattr(self.network, "evaluate_sequence"):
+                            seq_lp, seq_ent, seq_val = self.network.evaluate_sequence(
+                                c_obs, c_actions, (c_h, c_c)
+                            )
+                            all_new_log_probs.append(seq_lp.unsqueeze(-1))
+                            all_entropies.append(seq_ent.unsqueeze(-1))
+                            all_new_values.append(seq_val.unsqueeze(-1))
+                            all_old_log_probs.append(chunk["log_probs"].to(self.device))
+                            all_advantages.append(chunk["advantages"].to(self.device))
+                            all_returns.append(chunk["returns"].to(self.device))
+                            all_old_values.append(chunk["values"].to(self.device))
+                            continue
+
                         # Forward through chunk sequentially
                         chunk_log_probs: list[torch.Tensor] = []
                         chunk_entropies: list[torch.Tensor] = []

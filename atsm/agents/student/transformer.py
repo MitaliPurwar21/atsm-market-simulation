@@ -32,6 +32,10 @@ def _signed_log(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * torch.log1p(x.abs())
 
 
+# Positions of the portfolio value and the cash share in the global features.
+PORTFOLIO_FEATURES = (15, 16)
+
+
 def normalize_observation(obs: torch.Tensor, num_assets: int = 5) -> torch.Tensor:
     """Bring all observation features to a comparable scale.
 
@@ -184,6 +188,7 @@ class AssetTemporalTransformer(nn.Module):
         action_dim: int = 6,
         dropout: float = 0.1,
         normalize_observations: bool = True,
+        observe_portfolio: bool = True,
     ) -> None:
         """Initialize the student network.
 
@@ -199,9 +204,12 @@ class AssetTemporalTransformer(nn.Module):
             action_dim: Output dimension for portfolio weights (6).
             dropout: Dropout rate (0.1).
             normalize_observations: Scale raw observations before the network.
+            observe_portfolio: Whether the policy sees its own portfolio value
+                and cash share.
         """
         super().__init__()
         self.normalize_observations = normalize_observations
+        self.observe_portfolio = observe_portfolio
         self.num_assets = num_assets
         self.per_asset_dim = per_asset_dim
         self.global_dim = global_dim
@@ -284,6 +292,7 @@ class AssetTemporalTransformer(nn.Module):
             lstm_hidden=config.lstm_hidden,
             dropout=config.dropout,
             normalize_observations=config.normalize_observations,
+            observe_portfolio=config.observe_portfolio,
         )
 
     def forward(
@@ -308,9 +317,40 @@ class AssetTemporalTransformer(nn.Module):
                 value: shape (batch, 1)
                 new_lstm_state: tuple of (h, c)
         """
-        batch_size = obs.shape[0]
+        cls_output = self._encode(obs)
+
+        # LSTM temporal memory
+        if lstm_state is None:
+            h, c = self.init_lstm_state(obs.shape[0], obs.device)
+        else:
+            h, c = lstm_state
+
+        h_new, c_new = self.lstm(cls_output, (h, c))
+
+        # Output heads
+        policy_logits = self.policy_head(h_new)
+        value = self.value_head(h_new)
+
+        return policy_logits, value, (h_new, c_new)
+
+    def _encode(self, obs: torch.Tensor) -> torch.Tensor:
+        """Encode observations up to the LSTM input.
+
+        This part has no memory, so steps of a sequence can form the batch.
+
+        Args:
+            obs: Observation tensor shape (batch, 769).
+
+        Returns:
+            CLS token output, shape (batch, d_model).
+        """
         if self.normalize_observations:
             obs = normalize_observation(obs, self.num_assets)
+        if not self.observe_portfolio:
+            keep = torch.ones(obs.shape[-1], device=obs.device, dtype=obs.dtype)
+            start = self.num_assets * self.per_asset_dim
+            keep[[start + i for i in PORTFOLIO_FEATURES]] = 0.0
+            obs = obs * keep
 
         # Split observation into per-asset blocks + global block
         # Per-asset: obs[:, i*148:(i+1)*148] for i in 0..4
@@ -335,23 +375,63 @@ class AssetTemporalTransformer(nn.Module):
         for layer in self.transformer_layers:
             x = layer(x)
 
-        # Extract CLS token output (last token)
-        cls_output = x[:, -1, :]  # (batch, d_model)
+        # CLS token output (last token)
+        return x[:, -1, :]
 
-        # LSTM temporal memory
-        if lstm_state is None:
-            h = torch.zeros(batch_size, self.lstm_hidden, device=obs.device)
-            c = torch.zeros(batch_size, self.lstm_hidden, device=obs.device)
-        else:
-            h, c = lstm_state
+    def mean_action_sequence(self, obs: torch.Tensor) -> torch.Tensor:
+        """Mean action at every step of whole episodes, starting without memory.
 
-        h_new, c_new = self.lstm(cls_output, (h, c))
+        Args:
+            obs: Observations, shape (episodes, steps, 769).
 
-        # Output heads
-        policy_logits = self.policy_head(h_new)
-        value = self.value_head(h_new)
+        Returns:
+            Weights of shape (episodes, steps, action_dim).
+        """
+        episodes, steps = obs.shape[:2]
+        encoded = self._encode(obs.flatten(0, 1)).unflatten(0, (episodes, steps))
+        state = self.init_lstm_state(episodes, obs.device)
+        hidden = []
+        for t in range(steps):
+            state = self.lstm(encoded[:, t], state)
+            hidden.append(state[0])
+        logits = self.policy_head(torch.stack(hidden, dim=1))
+        concentration = F.softplus(logits) + 1.0
+        return concentration / concentration.sum(dim=-1, keepdim=True)
 
-        return policy_logits, value, (h_new, c_new)
+    def evaluate_sequence(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        lstm_state: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate stored actions of consecutive steps.
+
+        Equivalent to calling get_action_and_value step by step, but the
+        transformer processes all steps at once.
+
+        Args:
+            obs: Observations, shape (steps, 769).
+            actions: Actions taken, shape (steps, action_dim).
+            lstm_state: LSTM state before the first step, each (1, lstm_hidden).
+
+        Returns:
+            Tuple of (log_prob, entropy, value), each of shape (steps,).
+        """
+        encoded = self._encode(obs)
+        hidden = []
+        for t in range(obs.shape[0]):
+            lstm_state = self.lstm(encoded[t : t + 1], lstm_state)
+            hidden.append(lstm_state[0])
+        h = torch.cat(hidden)
+        concentration = F.softplus(self.policy_head(h)) + 1.0
+        dirichlet = torch.distributions.Dirichlet(concentration)
+        actions = actions.clamp(1e-6, 1.0 - 1e-6)
+        actions = actions / actions.sum(dim=-1, keepdim=True)
+        return (
+            dirichlet.log_prob(actions),
+            dirichlet.entropy(),
+            self.value_head(h).squeeze(-1),
+        )
 
     def get_action_and_value(
         self,

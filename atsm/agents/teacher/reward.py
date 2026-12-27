@@ -241,6 +241,7 @@ class TeacherRewardCalculator:
         config_vector: NDArray[np.float64],
         training_progress: float,
         curriculum_entropy: float | None = None,
+        reference_improvement: float | None = None,
     ) -> tuple[float, dict[str, float]]:
         """Compute the teacher's ZPD reward.
 
@@ -250,6 +251,10 @@ class TeacherRewardCalculator:
             training_progress: Fraction of training complete [0, 1].
             curriculum_entropy: Shannon entropy of teacher's discrete actions
                 (for collapse detection). None to skip detection.
+            reference_improvement: Change of the student's Sharpe ratio on
+                fixed reference markets during this iteration. If None, the
+                change of the rolling training Sharpe ratio is used, which also
+                rises when the teacher picks easier markets.
 
         Returns:
             Tuple of (reward, info_dict):
@@ -271,7 +276,10 @@ class TeacherRewardCalculator:
 
         self._sharpe_history.append(student_episode_sharpe)
         sharpe_after = float(np.mean(list(self._sharpe_history)))
-        raw_improvement = max(sharpe_after - sharpe_before, 0.0)
+        if reference_improvement is not None:
+            raw_improvement = reference_improvement
+        else:
+            raw_improvement = max(sharpe_after - sharpe_before, 0.0)
 
         # Rolling Sharpe for adaptive progress (use current window mean)
         rolling_sharpe = sharpe_after

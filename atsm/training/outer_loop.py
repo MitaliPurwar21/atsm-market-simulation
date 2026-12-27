@@ -52,6 +52,13 @@ from atsm.core.types import (
 )
 from atsm.envs.market_env import MultiAssetMarketEnv
 from atsm.envs.vectorized_market import VectorizedMarketEnv
+from atsm.training.direct import (
+    RecentEpisodes,
+    ReferenceMarket,
+    direct_update,
+    record_episode,
+    with_random_start,
+)
 from atsm.training.ppo import PPOAgent, RolloutBuffer
 
 logger = logging.getLogger(__name__)
@@ -298,6 +305,7 @@ def train_outer_loop(
     # History
     history: dict[str, list[float]] = {
         "student_sharpe": [],
+        "reference_sharpe": [],
         "student_return": [],
         "student_sortino": [],
         "student_drawdown": [],
@@ -313,6 +321,19 @@ def train_outer_loop(
     else:
         easy_config, easy_agents = get_easy_config()
 
+    # The student's progress is measured on fixed episodes of the base market.
+    reference_market: ReferenceMarket | None = None
+    reference_score = 0.0
+    if base_agents is not None:
+        reference_market = ReferenceMarket(base_config, base_agents)
+        reference_score = reference_market.score(student_network)
+        logger.info(
+            "Reference market: equal weight has a Sharpe ratio of %.3f",
+            reference_market.equal_weight,
+        )
+
+    recent_episodes = RecentEpisodes()
+
     # LRU cache for GPU envs keyed on num_agents. Empty until first iter.
     # Only used when use_gpu_env is True; CPU path allocates per-iter as before.
     gpu_env_cache: "OrderedDict[int, VectorizedMarketEnv]" = OrderedDict()
@@ -325,6 +346,7 @@ def train_outer_loop(
     if initial_state is not None:
         warmup_complete = bool(initial_state.get("warmup_complete", warmup_complete))
         blend_ratio = float(initial_state.get("blend_ratio", blend_ratio))
+        recent_episodes = initial_state.get("recent_episodes", recent_episodes)
         student_sharpe_history = list(initial_state.get("student_sharpe_history", []))
         student_sortino_history = list(initial_state.get("student_sortino_history", []))
         student_drawdown_history = list(initial_state.get("student_drawdown_history", []))
@@ -401,6 +423,7 @@ def train_outer_loop(
             "history": {k: list(v) for k, v in history.items()},
             "teacher_reward_calc": teacher_reward_calc,
             "teacher_buffer": teacher_buffer,
+            "recent_episodes": recent_episodes,
             "curriculum_embedder": curriculum_embedder.state_dict(),
             "teacher_entropy_coeff": teacher_ppo_config.entropy_coeff,
             "next_iteration": it + 1,
@@ -472,6 +495,8 @@ def train_outer_loop(
         teacher_obs_flat = teacher_obs.flatten()
 
         # --- Step 2: Select market config ---
+        if base_agents is not None:
+            easy_config = with_random_start(base_config, seed + iteration)
         teacher_log_prob_val = 0.0
         teacher_value_val = 0.0
 
@@ -532,8 +557,8 @@ def train_outer_loop(
                 )
                 blend_ratio = min(blend_ratio + BLEND_INCREMENT, 1.0)
         elif use_fixed_config:
-            # No teacher — always use base config (true ablation)
-            market_config = base_config
+            # No teacher: always the base market
+            market_config = easy_config
             agent_configs = easy_agents
             config_vector = np.zeros(27, dtype=np.float64)
             teacher_discrete = np.zeros(8, dtype=np.int64)
@@ -584,7 +609,13 @@ def train_outer_loop(
                 ppo_config=student_ppo_config,
                 device=device,
                 student_config=student_config,
+                recent_episodes=recent_episodes,
             )
+        reference_improvement = None
+        if reference_market is not None:
+            new_score = reference_market.score(student_network)
+            reference_improvement = new_score - reference_score
+            reference_score = new_score
         episode_return = episode_metrics["return"]
         episode_sharpe = episode_metrics["sharpe"]
 
@@ -625,6 +656,7 @@ def train_outer_loop(
             config_vector=config_vector,
             training_progress=training_progress,
             curriculum_entropy=curriculum_entropy,
+            reference_improvement=reference_improvement,
         )
 
         # Propagate entropy collapse detection to PPO config
@@ -685,16 +717,23 @@ def train_outer_loop(
                 teacher_config.warmup_max_iters if teacher_config is not None
                 else 500
             )
-            if rolling_sharpe > _warmup_threshold or iteration >= _warmup_max:
+            # The training Sharpe ratio of an untrained student is already
+            # positive in the base market, so it cannot end the warmup.
+            skill = rolling_sharpe
+            if reference_market is not None:
+                skill = reference_score - reference_market.equal_weight
+            if skill > _warmup_threshold or iteration >= _warmup_max:
                 warmup_complete = True
                 logger.info(
-                    "Warmup complete at iteration %d (rolling Sharpe=%.3f)",
+                    "Warmup complete at iteration %d (Sharpe %.3f, threshold %.3f)",
                     iteration,
-                    rolling_sharpe,
+                    skill,
+                    _warmup_threshold,
                 )
 
         # --- Log ---
         history["student_sharpe"].append(episode_sharpe)
+        history["reference_sharpe"].append(reference_score)
         history["student_return"].append(episode_return)
         history["student_sortino"].append(episode_metrics["sortino"])
         history["student_drawdown"].append(episode_metrics["max_drawdown"])
@@ -710,6 +749,7 @@ def train_outer_loop(
                 log_callback({
                     "iteration": iteration + 1,
                     "student_sharpe": episode_sharpe,
+                    "reference_sharpe": reference_score,
                     "student_return": episode_return,
                     "student_sortino": episode_metrics["sortino"],
                     "student_drawdown": episode_metrics["max_drawdown"],
@@ -726,10 +766,11 @@ def train_outer_loop(
                 np.mean(student_sharpe_history[-10:]) if student_sharpe_history else 0.0
             )
             logger.info(
-                "Outer iter %d/%d | sharpe=%.3f | teacher_r=%.3f | blend=%.2f | warmup=%s",
+                "Outer iter %d/%d | sharpe=%.3f | reference=%.3f | teacher_r=%.3f | blend=%.2f | warmup=%s",
                 iteration + 1,
                 outer_iterations,
                 recent_sharpe,
+                reference_score,
                 teacher_reward,
                 blend_ratio,
                 warmup_complete,
@@ -850,6 +891,62 @@ def _build_teacher_observation(
     return obs
 
 
+def _run_direct_episode(
+    env: MultiAssetMarketEnv,
+    network: Any,
+    optimizer: torch.optim.Optimizer,
+    max_grad_norm: float,
+    device: torch.device,
+    student_config: StudentConfig,
+    recent_episodes: RecentEpisodes,
+) -> dict[str, float]:
+    """Trade one live episode with the current policy, then improve it.
+
+    Args:
+        env: Market environment for this episode.
+        network: Student network.
+        optimizer: Optimizer of the student network.
+        max_grad_norm: Gradient clipping threshold.
+        device: Torch device.
+        student_config: Student config for the reported reward.
+        recent_episodes: Store of the latest episodes.
+
+    Returns:
+        Same metrics as _run_student_episode.
+    """
+    network.eval()
+    lstm_state = network.init_lstm_state(batch_size=1, device=device)
+
+    def policy(obs: NDArray[np.float64]) -> NDArray[np.float64]:
+        nonlocal lstm_state
+        with torch.no_grad():
+            action, lstm_state = network.get_mean_action(
+                torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0),
+                lstm_state,
+            )
+        return action.squeeze(0).cpu().numpy().astype(np.float64)
+
+    observations, prices, actions, values = record_episode(env, policy)
+
+    reward_calc = RewardCalculator(
+        num_assets=env.config.num_assets,
+        dsr_eta=student_config.dsr_eta,
+        turnover_penalty=student_config.turnover_penalty,
+        drawdown_penalty=student_config.drawdown_penalty,
+        drawdown_threshold=student_config.drawdown_threshold,
+    )
+    reward_calc.reset(initial_value=values[0])
+    episode_return = sum(
+        reward_calc.compute(portfolio_value=value, current_weights=action)[0]
+        for value, action in zip(values[1:], actions, strict=True)
+    )
+
+    network.train()
+    recent_episodes.add(observations, prices, env.config.fee_rate)
+    direct_update(network, optimizer, recent_episodes.batch(), max_grad_norm)
+    return _episode_metrics(list(values[1:] / values[:-1] - 1.0), episode_return)
+
+
 def _run_student_episode(
     env: MultiAssetMarketEnv,
     network: Any,
@@ -857,6 +954,7 @@ def _run_student_episode(
     ppo_config: PPOConfig,
     device: torch.device,
     student_config: StudentConfig | None = None,
+    recent_episodes: RecentEpisodes | None = None,
 ) -> dict[str, float]:
     """Run one full student episode and perform PPO update.
 
@@ -871,6 +969,17 @@ def _run_student_episode(
     Returns:
         Dict with keys: return, sharpe, sortino, max_drawdown, volatility, win_rate.
     """
+    if student_config is not None and student_config.algorithm == "direct":
+        return _run_direct_episode(
+            env,
+            network,
+            ppo_agent.optimizer,
+            ppo_config.max_grad_norm,
+            device,
+            student_config,
+            recent_episodes or RecentEpisodes(),
+        )
+
     obs_np, info = env.reset()
     lstm_state = network.init_lstm_state(batch_size=1, device=device)
     reward_calc = RewardCalculator(
@@ -972,7 +1081,21 @@ def _run_student_episode(
     )
     ppo_agent.update(buffer)
 
-    # Compute episode metrics
+    return _episode_metrics(step_returns, episode_return)
+
+
+def _episode_metrics(
+    step_returns: list[float], episode_return: float
+) -> dict[str, float]:
+    """Summarize one episode.
+
+    Args:
+        step_returns: Portfolio return of each step.
+        episode_return: Total reward of the episode.
+
+    Returns:
+        Dict with keys: return, sharpe, sortino, max_drawdown, volatility, win_rate.
+    """
     if len(step_returns) > 1:
         returns_arr = np.array(step_returns)
         mean_r = float(np.mean(returns_arr))

@@ -405,6 +405,12 @@ class StudentConfig:
         max_single_asset_weight: Per-stock diversification cap.
         min_cash_weight: Minimum cash allocation.
         normalize_observations: Scale raw observations before the network.
+        observe_portfolio: Let the policy see its own portfolio value and cash
+            share. In direct training these inputs follow from its own earlier
+            decisions, and the student learned to repeat them ("in cash, so stay
+            in cash") instead of reacting to the market.
+        algorithm: "direct" maximizes the episode's Sharpe ratio by gradient
+            ascent, "ppo" uses proximal policy optimization.
     """
 
     hidden_dim: int = 128
@@ -414,6 +420,8 @@ class StudentConfig:
     lstm_hidden: int = 128
     dropout: float = 0.1
     normalize_observations: bool = True
+    observe_portfolio: bool = False
+    algorithm: str = "direct"
     lr: float = 3e-4
     turnover_penalty: float = 0.001
     drawdown_penalty: float = 0.5
@@ -433,7 +441,9 @@ class TeacherConfig:
 
     Attributes:
         type: Teacher algorithm to use.
-        warmup_sharpe_threshold: Student Sharpe that ends curriculum warmup.
+        warmup_sharpe_threshold: Sharpe ratio that ends the warmup in the base
+            market, measured as the lead over equal weight on the reference
+            market if there is one.
         improvement_weight: Weight of improvement signal in ZPD reward.
         difficulty_weight: Weight of difficulty signal in ZPD reward.
         diversity_weight: Weight of diversity signal in ZPD reward.
