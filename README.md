@@ -92,7 +92,22 @@ contain information that a student can use.
 
 ## Results
 
-No results are available for the current market yet.
+One student was trained without a teacher in the current market (1,000 iterations,
+seed 42) and evaluated on 20 held-out episodes of 1,000 steps:
+
+| Strategy | Sharpe ratio | Return | Maximum drawdown |
+|---|---|---|---|
+| Rule that invests only in bull regimes | 1.16 | 9.6 % | 1.7 % |
+| Equal weight | 0.44 | 3.8 % | 6.3 % |
+| Buy and hold | 0.42 | 3.7 % | 6.4 % |
+| Student, no teacher | 0.41 | 4.1 % | 5.4 % |
+
+The student does not beat equal weight (difference -0.03, 95 % confidence interval
+-0.11 to 0.05). It varies its weights over time, but holds a similar share of cash
+in bull and bear regimes, although the regime is part of its observation. Training
+Sharpe ratios did not improve between the first and the last iterations. The
+teacher conditions will be trained once the student learns to use this signal.
+Data: `docs/results/no-teacher-seed42`.
 
 The first laptop runs, in `docs/results/laptop-seed42` (commit 5aa2ab2), are kept
 for reference but do not say which teacher is better. They led to the following
