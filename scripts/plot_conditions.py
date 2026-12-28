@@ -29,14 +29,16 @@ SCENARIOS = {
     "normal": "Normal market",
     "momentum_herding": "Momentum herding",
     "liquidity_withdrawal": "Liquidity withdrawal",
-    "manipulator_dominance": "Manipulator dominance",
     "crisis_regime": "Crisis regime",
     "flash_crash": "Flash crash",
     "correlation_breakdown": "Correlation breakdown",
     "high_fees": "High fees",
-    "mixed_stress": "Mixed stress",
-    "adversarial_population": "Adversarial population",
+    # Several manipulators, whose stale orders reward frequent trading.
+    "manipulator_dominance": "Manipulator dominance*",
+    "mixed_stress": "Mixed stress*",
+    "adversarial_population": "Adversarial population*",
 }
+NUM_AFFECTED = 3
 
 
 def plot_training(history: pl.DataFrame, path: Path) -> None:
@@ -59,7 +61,8 @@ def plot_training(history: pl.DataFrame, path: Path) -> None:
 def plot_scenarios(results: pl.DataFrame, path: Path) -> None:
     """Mean Sharpe ratio per scenario; small dots are single training seeds."""
     fig, ax = plt.subplots(figsize=(8.5, 6))
-    rows = np.arange(len(SCENARIOS))[::-1]
+    rows = np.arange(len(SCENARIOS))[::-1].astype(float)
+    rows[:-NUM_AFFECTED] += 0.6
     equal = results.filter(pl.col("baseline") == "EqualWeight")
     for row, scenario in zip(rows, SCENARIOS, strict=True):
         mean = equal.filter(pl.col("scenario") == scenario)["sharpe"].mean()
@@ -82,12 +85,26 @@ def plot_scenarios(results: pl.DataFrame, path: Path) -> None:
                 zorder=4,
                 label=label if scenario == "normal" else None,
             )
+    random = results.filter(pl.col("baseline") == "RandomWeight")
+    values = [
+        random.filter(pl.col("scenario") == scenario)["sharpe"].mean()
+        for scenario in SCENARIOS
+    ]
+    ax.scatter(
+        values, rows, s=45, marker="D", facecolor="white", edgecolor=INK, zorder=5,
+        label="Random trading",
+    )
+    ax.axhline(NUM_AFFECTED - 0.2, color=MUTED, lw=0.8, ls=(0, (4, 3)))
     ax.plot([], [], color=INK, lw=2, label="Equal weight")
     ax.axvline(0, color=MUTED, lw=0.8)
     ax.set_yticks(rows, SCENARIOS.values())
     ax.tick_params(axis="y", length=0, labelcolor=INK)
-    ax.set_xlabel("Sharpe ratio (large: mean, small: training seeds)", color=MUTED)
-    ax.legend(loc="lower center", bbox_to_anchor=(0.4, 1.0), ncols=4, frameon=False)
+    ax.set_xlabel(
+        "Sharpe ratio (large: mean, small: training seeds)\n"
+        "* several manipulators: inflated for frequent trading",
+        color=MUTED,
+    )
+    ax.legend(loc="lower center", bbox_to_anchor=(0.36, 1.0), ncols=5, frameon=False)
     fig.tight_layout()
     fig.savefig(path, dpi=200, facecolor="white")
     plt.close(fig)

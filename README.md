@@ -122,26 +122,43 @@ contain information that a student can use.
 
 ## Results
 
-**A learned teacher did not improve the student.** Each condition was trained with three
-seeds for 600 iterations. Every student was evaluated on 20 held-out episodes of 1,000
-steps in the normal market and in each of nine stress scenarios:
+**In the normal market, the students clearly beat all baselines. There is no evidence that
+a learned teacher helps.** Each condition was trained with three seeds for 600 iterations.
+Every student was evaluated on 20 held-out episodes of 1,000 steps in the normal market
+and in each of nine stress scenarios (mean Sharpe ratios):
 
-| Strategy | Sharpe ratio, normal | Per training seed (42, 123, 456) | Return | Maximum drawdown | Sharpe ratio, stress |
-|---|---|---|---|---|---|
-| Student, no teacher | 1.15 | 1.15, 1.14, 1.15 | 9.8 % | 1.8 % | 0.37 |
-| Student, random markets | 1.13 | 1.15, 1.14, 1.08 | 9.6 % | 2.0 % | 0.40 |
-| Student, learned teacher | 0.83 | 1.11, 0.78, 0.58 | 7.7 % | 3.5 % | 0.25 |
-| Equal weight | 0.44 | | 3.8 % | 6.3 % | 0.08 |
-| Buy and hold | 0.42 | | 3.7 % | 6.4 % | 0.06 |
+| Strategy | Normal market | Per training seed (42, 123, 456) | Six stress scenarios | Three manipulator scenarios* |
+|---|---|---|---|---|
+| Student, no teacher | 1.15 | 1.15, 1.14, 1.15 | 0.24 | 0.63 |
+| Student, random markets | 1.13 | 1.15, 1.14, 1.08 | 0.28 | 0.63 |
+| Student, learned teacher | 0.83 | 1.11, 0.78, 0.58 | 0.16 | 0.45 |
+| Equal weight | 0.44 | | 0.03 | 0.18 |
+| Buy and hold | 0.42 | | 0.01 | 0.16 |
+| Random trading | 0.31 | | 0.02 | 1.07 |
+
+\* Not a valid comparison of strategies at the moment, see below.
 
 - Students trained without a teacher or on random markets beat all eleven baselines in
   the normal market with every seed. They hold almost only cash in bear markets and are
-  fully invested in bull markets.
+  fully invested in bull markets. Without a teacher, the return is 9.8 percent with a
+  maximum drawdown of 1.8 percent, compared with 3.8 and 6.3 percent for equal weight.
 - The learned teacher has the lowest average. Its difference to no teacher is -0.32 in
-  the normal market (95 % confidence interval -0.98 to 0.34, p = 0.17) and -0.11 under
-  stress (-0.31 to 0.08, p = 0.13). Three seeds are not enough to conclude that it is
-  worse.
-- Random markets and no teacher perform about equally well, also under stress.
+  the normal market (95 % confidence interval -0.98 to 0.34, p = 0.17) and -0.08 in the
+  six stress scenarios (-0.30 to 0.14, p = 0.26). Three seeds are not enough to conclude
+  that it is worse.
+- Random markets and no teacher perform about equally well.
+
+**Manipulator scenarios.** In the scenarios with two or three manipulators
+(`manipulator_dominance`, `mixed_stress`, `adversarial_population`), random trading and
+other strategies that trade often score far higher than elsewhere. Manipulators place
+large fake orders a few cents from the price and leave them unchanged for several steps
+while the price moves on. Whoever trades often can buy below and sell above the current
+price. In `manipulator_dominance`, this gain accounts for almost the entire return of
+random trading (20.9 of 22.5 percent). In a test in which manipulators renew these orders
+at every step, the Sharpe ratio of random trading falls from 1.61 to 0.25. The normal
+market contains one manipulator and is hardly affected: the student without a teacher
+(seed 42) reaches 1.12 instead of 1.15. The three scenarios are therefore reported
+separately until the simulator is corrected.
 
 The low average of the learned teacher comes from two runs whose training broke down.
 One run on random markets broke down as well, but recovered. Without a teacher, no run
@@ -151,10 +168,11 @@ broke down:
 
 ![Sharpe ratio per scenario](docs/results/three-conditions/scenarios.png)
 
-All strategies except holding cash lose money in the flash crash. With high fees, one student without a
-teacher falls far below equal weight.
+All strategies except holding cash lose money in the flash crash. With high fees, one
+student without a teacher falls far below equal weight.
 
-Data: `docs/results/three-conditions`. Figures: `scripts/plot_conditions.py`.
+Data: `docs/results/three-conditions` (the stress rows of `comparison.csv` include the
+manipulator scenarios). Figures: `scripts/plot_conditions.py`.
 
 ### Earlier results
 
@@ -201,8 +219,8 @@ corrections:
   assets can still deviate by several percent from the fundamental price (up to 6
   percent on average over an episode in 24 random markets).
 - Frequent trading is cheap: a strategy with random weights trades 30 times as much
-  as equal weight without a lower Sharpe ratio, because its limit orders often meet
-  favorably priced orders.
+  as equal weight, and its limit orders often meet favorably priced orders. With several
+  manipulators, this makes random trading profitable (see [Results](#results)).
 - The regime is part of the observation, so the student does not have to infer it from
   prices. A simple rule with the same information is a strong baseline.
 - The teacher receives one noisy reward per episode and is updated rarely, so it may
