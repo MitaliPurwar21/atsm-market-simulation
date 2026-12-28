@@ -124,68 +124,67 @@ to fees and spreads.
 
 ## Results
 
-> The results below were obtained before the order execution was corrected (commit
-> 4c513f2). The three conditions are being trained and evaluated again.
+**The students clearly beat all baselines in the normal market in eight of nine training
+runs. There is no evidence that a learned teacher helps.** Each condition was trained with
+three seeds for 600 iterations. Every student was evaluated on 20 held-out episodes of
+1,000 steps in the normal market and in each of nine stress scenarios:
 
-**In the normal market, the students clearly beat all baselines. There is no evidence that
-a learned teacher helps.** Each condition was trained with three seeds for 600 iterations.
-Every student was evaluated on 20 held-out episodes of 1,000 steps in the normal market
-and in each of nine stress scenarios (mean Sharpe ratios):
+| Strategy | Sharpe ratio, normal | Per training seed (42, 123, 456) | Return | Maximum drawdown | Sharpe ratio, stress |
+|---|---|---|---|---|---|
+| Student, no teacher | 2.12 | 2.34, 2.37, 1.66 | 8.3 % | 2.2 % | 0.78 |
+| Student, learned teacher | 2.12 | 1.90, 2.21, 2.24 | 9.4 % | 1.3 % | 0.83 |
+| Student, random markets | 1.66 | 2.20, 1.93, 0.85 | 5.9 % | 1.6 % | 0.60 |
+| Rule that invests only in bull regimes | 2.27 | | | | |
+| Equal weight | 0.83 | | 3.7 % | 6.2 % | 0.26 |
+| Buy and hold | 0.83 | | 3.7 % | 6.2 % | 0.25 |
+| Random trading | -8.62 | | -49.3 % | 49.4 % | -7.57 |
 
-| Strategy | Normal market | Per training seed (42, 123, 456) | Six stress scenarios | Three manipulator scenarios* |
-|---|---|---|---|---|
-| Student, no teacher | 1.15 | 1.15, 1.14, 1.15 | 0.24 | 0.63 |
-| Student, random markets | 1.13 | 1.15, 1.14, 1.08 | 0.28 | 0.63 |
-| Student, learned teacher | 0.83 | 1.11, 0.78, 0.58 | 0.16 | 0.45 |
-| Equal weight | 0.44 | | 0.03 | 0.18 |
-| Buy and hold | 0.42 | | 0.01 | 0.16 |
-| Random trading | 0.31 | | 0.02 | 1.07 |
+- Most students are almost fully invested in bull markets and hold mainly cash in bear
+  markets. They reach about the level of the simple rule that uses the same regime
+  information, but not more.
+- The learned teacher and no teacher have the same average. The difference is -0.01 in the
+  normal market (95 % confidence interval -1.31 to 1.30, p = 0.98) and 0.05 under stress
+  (-0.65 to 0.76, p = 0.78).
+- The learned teacher is 0.46 ahead of random markets (-1.67 to 2.58, p = 0.45). This is
+  mostly due to one failed run on random markets.
+- In the crisis, mixed stress and flash crash scenarios, no condition does well. In the
+  flash crash, every student loses money.
 
-\* Not a valid comparison of strategies at the moment, see below.
-
-- Students trained without a teacher or on random markets beat all eleven baselines in
-  the normal market with every seed. They hold almost only cash in bear markets and are
-  fully invested in bull markets. Without a teacher, the return is 9.8 percent with a
-  maximum drawdown of 1.8 percent, compared with 3.8 and 6.3 percent for equal weight.
-- The learned teacher has the lowest average. Its difference to no teacher is -0.32 in
-  the normal market (95 % confidence interval -0.98 to 0.34, p = 0.17) and -0.08 in the
-  six stress scenarios (-0.30 to 0.14, p = 0.26). Three seeds are not enough to conclude
-  that it is worse.
-- Random markets and no teacher perform about equally well.
-
-**Manipulator scenarios.** In the scenarios with two or three manipulators
-(`manipulator_dominance`, `mixed_stress`, `adversarial_population`), random trading and
-other strategies that trade often score far higher than elsewhere. Manipulators place
-large fake orders a few cents from the price and leave them unchanged for several steps
-while the price moves on. Whoever trades often can buy below and sell above the current
-price. In `manipulator_dominance`, this gain accounts for almost the entire return of
-random trading (20.9 of 22.5 percent). In a test in which manipulators renew these orders
-at every step, the Sharpe ratio of random trading falls from 1.61 to 0.25. The normal
-market contains one manipulator and is hardly affected: the student without a teacher
-(seed 42) reaches 1.12 instead of 1.15. The three scenarios are therefore reported
-separately.
-
-The reason goes beyond manipulators. Market makers quoted about 0.60 from the price, but
-a strategy's orders were limited to 0.01 from it. Orders were therefore only filled when
-another agent had mispriced an order. In a test that switches between stocks and cash,
-this took seven steps in the median in the normal market, and in several stress scenarios
-more than 40 percent of the orders were not filled within 40 steps. In the corrected
-market, market makers quote a spread of about 5 basis points and react last, manipulators
-renew their orders at every step, and strategies pay the spread.
-
-The low average of the learned teacher comes from two runs whose training broke down.
-One run on random markets broke down as well, but recovered. Without a teacher, no run
-broke down:
+Training is not reliably stable, and which condition is affected depends on the run:
 
 ![Sharpe ratio on the reference markets during training](docs/results/three-conditions/training.png)
 
+With seed 456, the student without a teacher started to hold stocks in crises about 15
+iterations before the end, and the student on random markets froze at a constant 88 percent
+cash after 390 iterations. The final student of every run was evaluated, as planned before
+training. In the previous experiment, the learned teacher was the condition with failed
+runs (see below). With three seeds, such failures decide the ranking.
+
 ![Sharpe ratio per scenario](docs/results/three-conditions/scenarios.png)
 
-All strategies except holding cash lose money in the flash crash. With high fees, one
-student without a teacher falls far below equal weight.
+Data: `docs/results/three-conditions`. Figures: `scripts/plot_conditions.py`.
 
-Data: `docs/results/three-conditions` (the stress rows of `comparison.csv` include the
-manipulator scenarios). Figures: `scripts/plot_conditions.py`.
+### Results before the correction of order execution
+
+In the previous experiment (commit 4c513f2), the students without a teacher reached a
+Sharpe ratio of 1.15, those on random markets 1.13, those with a learned teacher 0.83, and
+equal weight 0.44. The values are not comparable with the current ones, because traded
+prices were noisier. Two of three runs with a learned teacher had broken down.
+
+Random trading reached 1.07 in the three scenarios with several manipulators, more than any
+student, which revealed two errors:
+
+- **Stale fake orders.** Manipulators left large fake orders in the book while the price
+  moved on. Whoever traded often could buy below and sell above the current price.
+- **Orders without a counterparty.** Market makers quoted about 0.60 from the price, but a
+  strategy's orders were limited to 0.01 from it. They were only filled when another agent
+  had mispriced an order. In a test that switches between stocks and cash, this took seven
+  steps in the median in the normal market, and in several stress scenarios more than 40
+  percent of the orders were not filled within 40 steps.
+
+Now market makers quote a spread of about 5 basis points and react last, manipulators
+renew their orders at every step, and strategies pay the spread. Data:
+`docs/results/three-conditions-before-fix`.
 
 ### Earlier results
 
@@ -238,8 +237,8 @@ corrections:
   prices. A simple rule with the same information is a strong baseline.
 - The teacher receives one noisy reward per episode and is updated rarely, so it may
   need more training than the student.
-- Training on markets chosen by a teacher or at random is not reliably stable. The
-  comparison therefore reflects both the choice of markets and the stability of training.
+- Training is not reliably stable in any condition. The comparison therefore reflects both
+  the choice of markets and the stability of training.
 - Three training seeds per condition only reveal large differences.
 - The GPU market has not been updated with these corrections and is disabled.
 
