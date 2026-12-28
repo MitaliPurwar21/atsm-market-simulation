@@ -13,6 +13,7 @@ from atsm.training.direct import (
     RecentEpisodes,
     direct_update,
     episode_sharpe,
+    feasible_weights,
     long_run_regimes,
     with_random_start,
 )
@@ -33,8 +34,7 @@ def test_sharpe_matches_a_simple_backtest() -> None:
     returns = rng.normal(0.0, 0.01, size=(50, 5))
     fee = 0.001
 
-    held = np.minimum(weights[:, :5], 0.30)
-    held *= np.minimum(1.0, 0.95 / held.sum(axis=1, keepdims=True))
+    held = np.array([project_weights(w) for w in weights])[:, :5]
     trades = np.abs(np.diff(held, axis=0, prepend=np.zeros((1, 5)))).sum(axis=1)
     step = (held * returns).sum(axis=1) - fee * trades
     expected = step.mean() / step.std(ddof=1) * np.sqrt(252)
@@ -45,10 +45,15 @@ def test_sharpe_matches_a_simple_backtest() -> None:
     assert result.item() == pytest.approx(expected, rel=1e-4)
 
 
-def test_differentiable_limits_respect_the_environment_limits() -> None:
-    """Weights within the limits are left unchanged by the environment."""
-    weights = np.array([0.2, 0.2, 0.2, 0.1, 0.1, 0.2])
-    np.testing.assert_allclose(project_weights(weights), weights, atol=1e-6)
+def test_limits_match_the_environment() -> None:
+    """Training and environment apply the same portfolio limits."""
+    rng = np.random.default_rng(0)
+    for concentration in (0.1, 0.3, 1.0, 5.0):
+        weights = rng.dirichlet(np.full(6, concentration), size=500) + 1e-6
+        weights /= weights.sum(axis=1, keepdims=True)
+        expected = np.array([project_weights(w) for w in weights])
+        result = feasible_weights(torch.tensor(weights)).numpy()
+        np.testing.assert_allclose(result, expected, atol=1e-4)
 
 
 def test_sequence_matches_step_by_step(network: AssetTemporalTransformer) -> None:
@@ -123,3 +128,20 @@ def test_recent_episodes_keep_the_newest_and_drop_old_ones() -> None:
     assert len(batch) == 4
     np.testing.assert_allclose(batch[0][1], [[1.0], [1.0]])
     assert all(obs.min() >= 2 for obs, _, _ in batch)
+
+
+def test_a_weight_above_the_limit_can_be_reduced() -> None:
+    """The gradient lowers a losing position above the limit, never raises it."""
+    rng = np.random.default_rng(0)
+    for drift, lowers in ((-0.002, True), (0.002, False)):
+        weights = torch.zeros(1, 50, 6)
+        weights[..., 0], weights[..., 5] = 0.5, 0.5
+        weights.requires_grad_()
+        returns = np.zeros((1, 50, 5))
+        returns[..., 0] = rng.normal(drift, 0.001, size=50)
+        returns[..., 1] = rng.normal(0.0, 0.001, size=50)
+        (-episode_sharpe(weights, torch.tensor(returns), 0.0).sum()).backward()
+        gradient = weights.grad[..., 0]
+        assert (gradient >= 0).all()
+        if lowers:
+            assert gradient.sum() > 0

@@ -974,7 +974,7 @@ def _run_student_episode(
             env,
             network,
             ppo_agent.optimizer,
-            ppo_config.max_grad_norm,
+            student_config.direct_max_grad_norm,
             device,
             student_config,
             recent_episodes or RecentEpisodes(),

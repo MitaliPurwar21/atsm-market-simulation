@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 import torch
@@ -22,7 +23,11 @@ from numpy.typing import NDArray
 from torch import nn
 
 from atsm.agents.student.transformer import AssetTemporalTransformer
-from atsm.core.constants import MAX_SINGLE_ASSET_WEIGHT, MIN_CASH_WEIGHT
+from atsm.core.constants import (
+    CONSTRAINT_MAX_ITERATIONS,
+    MAX_SINGLE_ASSET_WEIGHT,
+    MIN_CASH_WEIGHT,
+)
 from atsm.core.types import AgentConfig, MarketConfig, Regime
 from atsm.envs.market_env import MultiAssetMarketEnv
 
@@ -63,6 +68,59 @@ def with_random_start(market: MarketConfig, seed: int) -> MarketConfig:
     )
 
 
+class _Limit(torch.autograd.Function):
+    """Limit values from below and above without losing the gradient there.
+
+    The gradient of a plain clamp is zero outside the limits, so a weight that is
+    too large could never be reduced again. Here the gradient passes whenever it
+    points back into the allowed range.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any, values: torch.Tensor, low: torch.Tensor, high: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(values <= low, values >= high)
+        return torch.minimum(torch.maximum(values, low), high)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        below, above = ctx.saved_tensors
+        # Gradient descent lowers a value if its gradient is positive.
+        grad = torch.where(above, grad.clamp(min=0.0), grad)
+        return torch.where(below, grad.clamp(max=0.0), grad), None, None
+
+
+def feasible_weights(weights: torch.Tensor) -> torch.Tensor:
+    """Differentiable version of the environment's portfolio limits.
+
+    Gives the same result as project_weights: stocks are capped, cash has a
+    minimum, and the difference is spread over the other positions in
+    proportion to their weights.
+
+    Args:
+        weights: Policy output, shape (..., num_assets + 1), cash last.
+
+    Returns:
+        Weights within the limits, same shape.
+    """
+    low = torch.zeros_like(weights)
+    low[..., -1] = MIN_CASH_WEIGHT
+    high = torch.full_like(weights, MAX_SINGLE_ASSET_WEIGHT)
+    high[..., -1] = 1.0
+    for _ in range(CONSTRAINT_MAX_ITERATIONS):
+        limited = (weights < low) | (weights > high)
+        if not limited.any():
+            break
+        weights = _Limit.apply(weights, low, high)
+        fixed = (weights * limited).sum(dim=-1, keepdim=True)
+        free = (weights * ~limited).sum(dim=-1, keepdim=True)
+        weights = torch.where(
+            limited, weights, weights * (1.0 - fixed) / free.clamp(min=1e-8)
+        )
+    return weights / weights.sum(dim=-1, keepdim=True)
+
+
 def episode_sharpe(
     weights: torch.Tensor, asset_returns: torch.Tensor, fee_rate: float | torch.Tensor
 ) -> torch.Tensor:
@@ -77,11 +135,7 @@ def episode_sharpe(
     Returns:
         Sharpe ratio of each episode, shape (episodes,).
     """
-    # Same limits as in the environment, written so that gradients pass.
-    stocks = weights[..., :-1].clamp(max=MAX_SINGLE_ASSET_WEIGHT)
-    invested = stocks.sum(dim=-1, keepdim=True)
-    max_invested = 1.0 - MIN_CASH_WEIGHT
-    stocks = stocks * (max_invested / invested.clamp(min=1e-8)).clamp(max=1.0)
+    stocks = feasible_weights(weights)[..., :-1]
 
     before = torch.cat([torch.zeros_like(stocks[:, :1]), stocks[:, :-1]], dim=1)
     fees = fee_rate * (stocks - before).abs().sum(dim=-1)

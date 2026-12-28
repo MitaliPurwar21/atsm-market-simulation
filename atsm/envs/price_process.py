@@ -538,7 +538,7 @@ class FundamentalPriceProcess:
         try:
             return np.asarray(np.linalg.cholesky(corr_matrix), dtype=np.float64)
         except np.linalg.LinAlgError:
-            logger.warning("Correlation matrix not PSD, applying Higham projection")
+            logger.debug("Correlation matrix not PSD, applying Higham projection")
             projected = higham_nearest_correlation(corr_matrix)
             try:
                 return np.asarray(np.linalg.cholesky(projected), dtype=np.float64)

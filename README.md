@@ -43,7 +43,9 @@ portfolio at the same prices is known. The Sharpe ratio of an episode is therefo
 differentiable function of the student's weights and is maximized by gradient ascent,
 following Moody and Saffell (2001), "Learning to Trade via Direct Reinforcement".
 Weight limits and fees are part of the calculation. Each update averages the newest
-episode and three of the last 32, because updates from single episodes were unstable.
+episode and three of the last 32, and gradients are clipped at a norm of 0.05. With
+weaker clipping, single markets chosen by a teacher pushed the policy into a constant
+output in three of four test runs; with this value, in none of four.
 Returns are taken from the fundamental price; the evaluation uses traded prices.
 
 **Teacher.** The teacher is trained with PPO. It is rewarded for the student's

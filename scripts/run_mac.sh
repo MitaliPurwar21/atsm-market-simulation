@@ -14,7 +14,7 @@ SEEDS="${SEEDS:-42}"
 TEACHERS="${TEACHERS:-ppo none random}"
 ITERATIONS="${ITERATIONS:-600}"
 CONFIG="${CONFIG:-configs/mac.yaml}"
-export ATSM_SAVE_EVERY_N="${ATSM_SAVE_EVERY_N:-50}"
+export ATSM_SAVE_EVERY_N="${ATSM_SAVE_EVERY_N:-100}"
 export PYTHONUNBUFFERED=1
 
 # Keep macOS awake while training.

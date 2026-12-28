@@ -411,6 +411,10 @@ class StudentConfig:
             in cash") instead of reacting to the market.
         algorithm: "direct" maximizes the episode's Sharpe ratio by gradient
             ascent, "ppo" uses proximal policy optimization.
+        direct_max_grad_norm: Gradient clipping threshold of direct training.
+            Typical gradient norms are around 0.05. Single markets chosen by a
+            teacher produce much larger ones, which could push the policy into a
+            constant output from which it did not recover.
     """
 
     hidden_dim: int = 128
@@ -422,6 +426,7 @@ class StudentConfig:
     normalize_observations: bool = True
     observe_portfolio: bool = False
     algorithm: str = "direct"
+    direct_max_grad_norm: float = 0.05
     lr: float = 3e-4
     turnover_penalty: float = 0.001
     drawdown_penalty: float = 0.5
