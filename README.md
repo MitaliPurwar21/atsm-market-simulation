@@ -252,6 +252,7 @@ corrections:
 | `atsm/evaluation` | Metrics, baselines, stress scenarios, statistical tests |
 | `configs` | Experiment configurations |
 | `scripts` | Training, evaluation and figures; `scripts/zaratan` for the cluster |
+| `prototypes` | First steps of follow-up research, such as `backtest_overfitting` |
 | `docs` | Cluster guide, design decisions, and records of the original project in `docs/history` |
 
 ## Acknowledgments
