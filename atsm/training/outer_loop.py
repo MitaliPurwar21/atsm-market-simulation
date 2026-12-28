@@ -53,6 +53,7 @@ from atsm.core.types import (
 from atsm.envs.market_env import MultiAssetMarketEnv
 from atsm.envs.vectorized_market import VectorizedMarketEnv
 from atsm.training.direct import (
+    HALF_SPREAD,
     RecentEpisodes,
     ReferenceMarket,
     direct_update,
@@ -942,7 +943,7 @@ def _run_direct_episode(
     )
 
     network.train()
-    recent_episodes.add(observations, prices, env.config.fee_rate)
+    recent_episodes.add(observations, prices, env.config.fee_rate + HALF_SPREAD)
     direct_update(network, optimizer, recent_episodes.batch(), max_grad_norm)
     return _episode_metrics(list(values[1:] / values[:-1] - 1.0), episode_return)
 

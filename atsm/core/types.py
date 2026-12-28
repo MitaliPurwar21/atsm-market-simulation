@@ -244,12 +244,13 @@ class MarketMakerParams:
     Attributes:
         base_gamma: Risk aversion parameter.
         max_inventory: Absolute position limit per asset.
-        kappa: Estimated order arrival intensity.
+        kappa: Estimated order arrival intensity. The quoted spread is about
+            2 / kappa, so 40 gives 0.05 at prices around 100 (5 basis points).
     """
 
     base_gamma: float = 0.1
     max_inventory: int = 10000
-    kappa: float = 1.5
+    kappa: float = 40.0
 
 
 @dataclass

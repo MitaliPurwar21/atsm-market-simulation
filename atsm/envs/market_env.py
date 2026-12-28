@@ -34,6 +34,8 @@ import numpy as np
 from gymnasium import spaces
 from numpy.typing import NDArray
 
+from atsm.agents.zoo.manipulator import ManipulatorAgent
+from atsm.agents.zoo.market_maker import MarketMakerAgent
 from atsm.core.constants import (
     DRAWDOWN_PENALTY_LAMBDA,
     DRAWDOWN_THRESHOLD,
@@ -43,9 +45,9 @@ from atsm.core.constants import (
     DSR_ETA,
     MIN_TRADE_FRACTION,
     OPPONENT_ROLLING_WINDOW,
+    STUDENT_MAX_SLIPPAGE,
     TURNOVER_PENALTY_LAMBDA,
 )
-from atsm.agents.zoo.market_maker import MarketMakerAgent
 from atsm.core.registry import create_population, ensure_market_makers
 from atsm.core.types import (
     AgentConfig,
@@ -313,6 +315,11 @@ class MultiAssetMarketEnv(gym.Env):
         # Source: PLAN Part 3, line 160
         agent_indices = list(range(len(self._zoo_agents)))
         self._agent_rng.shuffle(agent_indices)
+        # Market makers react last. Otherwise their new quotes are used up by
+        # orders that other agents are about to cancel.
+        agent_indices.sort(
+            key=lambda i: isinstance(self._zoo_agents[i], MarketMakerAgent)
+        )
 
         for idx in agent_indices:
             agent = self._zoo_agents[idx]
@@ -321,7 +328,7 @@ class MultiAssetMarketEnv(gym.Env):
             agent_asset_id = getattr(agent, "asset_id", 0)
             zoo_obs_for_agent = self._build_zoo_observation(agent_asset_id, agent=agent)
             agent.observe(zoo_obs_for_agent)
-            if isinstance(agent, MarketMakerAgent):
+            if isinstance(agent, (MarketMakerAgent, ManipulatorAgent)):
                 agent.set_reference_price(float(new_prices[agent_asset_id]))
 
             # Cancel orders first
@@ -452,13 +459,14 @@ class MultiAssetMarketEnv(gym.Env):
 
             quantity = abs(delta) / mid_prices[i]
 
+            # The limit lies beyond the best quote, so the order is filled at
+            # once and pays the spread. An order close to the mid price would
+            # only be filled when somebody else misprices an order.
             if delta > 0:
-                # BUY at mid + tick_size
-                price = mid_prices[i] + self.config.tick_size
+                price = mid_prices[i] * (1.0 + STUDENT_MAX_SLIPPAGE)
                 side = OrderSide.BUY
             else:
-                # SELL at mid - tick_size
-                price = mid_prices[i] - self.config.tick_size
+                price = mid_prices[i] * (1.0 - STUDENT_MAX_SLIPPAGE)
                 side = OrderSide.SELL
 
             order = Order(

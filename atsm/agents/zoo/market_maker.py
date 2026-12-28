@@ -36,7 +36,7 @@ from atsm.core.types import (
 )
 
 # Default order size for market maker quotes
-_DEFAULT_QUOTE_SIZE: float = 10.0
+_DEFAULT_QUOTE_SIZE: float = 100.0
 
 
 @register_agent("market_maker")

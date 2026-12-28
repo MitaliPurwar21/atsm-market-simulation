@@ -35,7 +35,10 @@ from atsm.envs.market_env import MultiAssetMarketEnv
 # evaluation episodes seeds from 1,000,001.
 REFERENCE_SEED_START = 4_000_001
 
-# Observations, asset returns and fee rate of one episode.
+# Half of the usual bid-ask spread relative to the price, paid on every trade.
+HALF_SPREAD = 0.00025
+
+# Observations, asset returns and trading cost of one episode.
 Episode = tuple[NDArray[np.float32], NDArray[np.float32], float]
 
 
@@ -130,7 +133,7 @@ def episode_sharpe(
         weights: Policy output, shape (episodes, steps, num_assets + 1).
         asset_returns: Return of each asset after each step,
             shape (episodes, steps, num_assets).
-        fee_rate: Proportional fee per trade, one value or shape (episodes, 1).
+        fee_rate: Proportional cost per trade, one value or shape (episodes, 1).
 
     Returns:
         Sharpe ratio of each episode, shape (episodes,).
@@ -173,7 +176,7 @@ class RecentEpisodes:
         Args:
             observations: Observations, shape (steps, obs_dim).
             prices: Fundamental price after each step, shape (steps, num_assets).
-            fee_rate: Proportional fee per trade.
+            fee_rate: Proportional cost per trade (fee and half spread).
         """
         returns = (prices[1:] / prices[:-1] - 1.0).astype(np.float32)
         self._episodes.append((observations[:-1], returns, fee_rate))
@@ -247,7 +250,7 @@ class ReferenceMarket:
             agents: Agent population of the base market.
             num_episodes: Number of episodes.
         """
-        self._fee_rate = market.fee_rate
+        self._fee_rate = market.fee_rate + HALF_SPREAD
         weights = np.full(market.num_assets + 1, 1.0 / (market.num_assets + 1))
         observations, returns = [], []
         quantiles = (np.arange(num_episodes) + 0.5) / num_episodes

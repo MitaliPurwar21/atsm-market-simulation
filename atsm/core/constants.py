@@ -117,6 +117,9 @@ CONSTRAINT_CONVERGENCE_TOL: float = 1e-10  # |sum(w) - 1.0| tolerance
 
 MIN_TRADE_FRACTION: float = 0.005  # 0.5% of portfolio value; avoids micro-rebalancing
 
+# Limit of the student's orders relative to the mid price.
+STUDENT_MAX_SLIPPAGE: float = 0.002
+
 # ===========================================================================
 # Imitation Pre-Training (Behavioral Cloning)
 # ===========================================================================

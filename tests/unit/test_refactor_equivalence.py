@@ -70,7 +70,7 @@ def _build_env() -> VectorizedMarketEnv:
             agent_type=AgentType.MARKET_MAKER,
             count=2,
             aggressiveness=1.0,
-            params=MarketMakerParams(),
+            params=MarketMakerParams(kappa=1.5),
         ),
         AgentConfig(
             agent_type=AgentType.MOMENTUM,

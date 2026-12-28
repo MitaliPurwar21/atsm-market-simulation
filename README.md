@@ -30,7 +30,8 @@ project (see [Acknowledgments](#acknowledgments)).
 - Checkpoints are written atomically and include the teacher's configuration
   embedding, so that a resumed run continues with the same teacher inputs.
 - Traded prices follow the fundamental price, and strategies are small enough not
-  to move the market with their own orders.
+  to move the market with their own orders. Orders are filled at once and pay the
+  bid-ask spread.
 - The student is trained directly on the Sharpe ratio instead of with PPO, and the
   teacher's reward measures the student's progress on fixed reference markets
   (see [Method](#method)).
@@ -111,16 +112,20 @@ current market (five episodes of 1,000 steps):
 
 | Check | Result |
 |---|---|
-| Traded prices follow the fundamental price | Mean gap of 0.3 to 0.8 percent on all assets, including a permanent crisis |
-| Equal weight loses money in a permanent crisis | -11.7 percent on average |
-| Buying barely moves prices without drift | 0.05 percent or less |
+| Traded prices follow the fundamental price | Mean gap of 0.01 percent or less on all assets, including a permanent crisis |
+| Equal weight loses money in a permanent crisis | -12.2 percent on average |
+| Buying barely moves prices without drift | 0.01 percent or less |
 | Holding cash earns exactly zero | Yes |
 
-A simple rule that invests only in bull regimes reaches a Sharpe ratio of 1.06,
-compared with 0.20 for equal weight (twelve episodes). The observations therefore
-contain information that a student can use.
+A simple rule that invests only in bull regimes reaches a Sharpe ratio of 2.27,
+compared with 0.83 for equal weight (20 episodes). The observations therefore contain
+information that a student can use. Trading at random loses about half of the capital
+to fees and spreads.
 
 ## Results
+
+> The results below were obtained before the order execution was corrected (commit
+> 4c513f2). The three conditions are being trained and evaluated again.
 
 **In the normal market, the students clearly beat all baselines. There is no evidence that
 a learned teacher helps.** Each condition was trained with three seeds for 600 iterations.
@@ -158,7 +163,15 @@ random trading (20.9 of 22.5 percent). In a test in which manipulators renew the
 at every step, the Sharpe ratio of random trading falls from 1.61 to 0.25. The normal
 market contains one manipulator and is hardly affected: the student without a teacher
 (seed 42) reaches 1.12 instead of 1.15. The three scenarios are therefore reported
-separately until the simulator is corrected.
+separately.
+
+The reason goes beyond manipulators. Market makers quoted about 0.60 from the price, but
+a strategy's orders were limited to 0.01 from it. Orders were therefore only filled when
+another agent had mispriced an order. In a test that switches between stocks and cash,
+this took seven steps in the median in the normal market, and in several stress scenarios
+more than 40 percent of the orders were not filled within 40 steps. In the corrected
+market, market makers quote a spread of about 5 basis points and react last, manipulators
+renew their orders at every step, and strategies pay the spread.
 
 The low average of the learned teacher comes from two runs whose training broke down.
 One run on random markets broke down as well, but recovered. Without a teacher, no run
@@ -215,12 +228,12 @@ corrections:
 
 ## Limitations
 
-- In extreme agent populations chosen by a teacher, the traded price of single
-  assets can still deviate by several percent from the fundamental price (up to 6
-  percent on average over an episode in 24 random markets).
-- Frequent trading is cheap: a strategy with random weights trades 30 times as much
-  as equal weight, and its limit orders often meet favorably priced orders. With several
-  manipulators, this makes random trading profitable (see [Results](#results)).
+- Market makers now absorb the orders of the other agents, so the agent population has
+  little influence on prices. Scenarios that only change the population, such as
+  `momentum_herding`, are close to the normal market.
+- In extreme agent populations chosen by a teacher, traded prices can still deviate from
+  the fundamental price (up to 1.3 percent on average over an episode in 24 random
+  markets, median 0.05 percent).
 - The regime is part of the observation, so the student does not have to infer it from
   prices. A simple rule with the same information is a strong baseline.
 - The teacher receives one noisy reward per episode and is updated rarely, so it may

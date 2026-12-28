@@ -3,7 +3,10 @@
 Strategy per PLAN Part 4, lines 291-302 (3-phase cycle):
     1. SPOOF (3-5 steps): Place large fake LIMIT orders (10x normal size),
        3-5 ticks from best quote. Creates illusion of demand/supply.
-    2. WAIT (2-5 steps): Other agents react, pushing price.
+       The orders are renewed at every step around the current price, so that
+       they stay close to the market without being filled.
+    2. WAIT (2-5 steps): Other agents react, pushing price. The fake orders
+       stay in the book.
     3. TRADE (1 step): Cancel all spoofs via cancel_orders(). Place real
        MARKET order on opposite side to profit from price movement.
     4. Repeat in opposite direction.
@@ -50,8 +53,8 @@ class ManipulatorAgent(BaseZooAgent):
     wait for other agents to react, then cancel the fakes and trade
     on the opposite side to profit from the induced price movement.
 
-    This agent overrides cancel_orders() to selectively cancel only
-    during the TRADE phase (cancelling all spoofs at once).
+    This agent overrides cancel_orders() to track its fake orders separately
+    from its real ones.
 
     Attributes:
         params: ManipulatorParams (phase durations, spoof multiplier).
@@ -105,27 +108,36 @@ class ManipulatorAgent(BaseZooAgent):
         self._phase_steps_remaining: int = 0
         self._spoof_direction: OrderSide = OrderSide.BUY
         self._spoof_order_ids: list[OrderID] = []
-        self._entry_price: float = 0.0
+        self._num_spoofs: int = 0
+        self._reference_price: float | None = None
 
         # Initialize first cycle
         self._start_new_cycle()
 
-    def cancel_orders(self) -> list[OrderID]:
-        """Cancel orders selectively based on current phase.
+    def set_reference_price(self, price: float) -> None:
+        """Set the price that the fake orders are placed around.
 
-        During TRADE phase: cancel all spoof orders (the key manipulation step).
-        During SPOOF/WAIT phases: cancel nothing (spoofs must stay visible).
+        Prices move by much more than the distance of the fake orders within a
+        step. Orders that stay at an old price would be a gift to every strategy
+        that trades often.
+
+        Args:
+            price: Current fundamental price of the traded asset.
+        """
+        self._reference_price = price
+
+    def cancel_orders(self) -> list[OrderID]:
+        """Cancel all fake orders of the previous step.
+
+        In the SPOOF and WAIT phases they are placed again at the current price.
+        In the TRADE phase they are gone before the real order is placed.
 
         Returns:
             List of order IDs to cancel.
-
-        Source: PLAN Part 4, line 297
         """
-        if self._phase == _Phase.TRADE:
-            ids = list(self._spoof_order_ids)
-            self._spoof_order_ids.clear()
-            return ids
-        return []
+        ids = list(self._spoof_order_ids)
+        self._spoof_order_ids.clear()
+        return ids
 
     def _compute_orders(self) -> list[Order]:
         """Execute the current phase of the spoof-and-trade cycle.
@@ -144,9 +156,10 @@ class ManipulatorAgent(BaseZooAgent):
             return orders
 
         elif self._phase == _Phase.WAIT:
+            orders = self._place_spoofs()
             if self._phase_steps_remaining <= 0:
                 self._transition_to(_Phase.TRADE)
-            return []
+            return orders
 
         elif self._phase == _Phase.TRADE:
             orders = self._execute_trade_phase()
@@ -162,46 +175,45 @@ class ManipulatorAgent(BaseZooAgent):
         return []
 
     def _execute_spoof_phase(self) -> list[Order]:
-        """Place large fake LIMIT orders to create illusion of demand/supply.
-
-        Spoofs are placed 3-5 ticks from the best quote on the spoof side,
-        with size = normal_size * spoof_multiplier.
+        """Add one fake order and renew the existing ones.
 
         Returns:
-            List with 1 spoof order.
-
-        Source: PLAN Part 4, lines 293-294
+            One order per step spent in the SPOOF phase.
         """
-        mid = self._get_mid()
-        self._entry_price = mid
+        self._num_spoofs += 1
+        return self._place_spoofs()
 
-        # Spoof distance: 3-5 ticks from best quote
-        tick_offset = self.rng.integers(3, 6)
-        spoof_size = _REAL_TRADE_SIZE * self.spoof_multiplier
+    def _place_spoofs(self) -> list[Order]:
+        """Place the fake orders 3-5 ticks from the current price.
 
-        if self._spoof_direction == OrderSide.BUY:
-            price = mid - float(tick_offset) * self.tick_size
-            side = OrderSide.BUY
-        else:
-            price = mid + float(tick_offset) * self.tick_size
-            side = OrderSide.SELL
+        Returns:
+            List of limit orders on the side of the spoof.
+        """
+        price = self._reference_price
+        if price is None:
+            price = self._get_mid()
+        sign = -1.0 if self._spoof_direction == OrderSide.BUY else 1.0
 
-        # Create spoof order directly — bypass _make_limit_order so the ID
-        # only goes into _spoof_order_ids, not _outstanding_orders.
-        order_id = self._next_order_id
-        self._next_order_id += 1
-        order = Order(
-            order_id=order_id,
-            agent_id=self.agent_id,
-            asset_id=self.asset_id,
-            order_type=OrderType.LIMIT,
-            side=side,
-            price=price,
-            quantity=spoof_size,
-            timestamp=self._step,
-        )
-        self._spoof_order_ids.append(order_id)
-        return [order]
+        orders = []
+        for _ in range(self._num_spoofs):
+            # The ID only goes into _spoof_order_ids, not _outstanding_orders.
+            order_id = self._next_order_id
+            self._next_order_id += 1
+            self._spoof_order_ids.append(order_id)
+            tick_offset = float(self.rng.integers(3, 6))
+            orders.append(
+                Order(
+                    order_id=order_id,
+                    agent_id=self.agent_id,
+                    asset_id=self.asset_id,
+                    order_type=OrderType.LIMIT,
+                    side=self._spoof_direction,
+                    price=price + sign * tick_offset * self.tick_size,
+                    quantity=_REAL_TRADE_SIZE * self.spoof_multiplier,
+                    timestamp=self._step,
+                )
+            )
+        return orders
 
     def _execute_trade_phase(self) -> list[Order]:
         """Cancel spoofs and place real MARKET order on opposite side.
@@ -232,7 +244,7 @@ class ManipulatorAgent(BaseZooAgent):
         """
         self._phase = phase
         if phase == _Phase.SPOOF:
-            self._spoof_order_ids.clear()
+            self._num_spoofs = 0
             self._phase_steps_remaining = int(
                 self.rng.integers(
                     self.params.spoof_phase_min, self.params.spoof_phase_max + 1
@@ -256,7 +268,7 @@ class ManipulatorAgent(BaseZooAgent):
         self._phase = _Phase.SPOOF
         self._phase_steps_remaining = 0
         self._spoof_order_ids.clear()
-        self._entry_price = 0.0
+        self._reference_price = None
         # Randomly choose initial spoof direction
         self._spoof_direction = (
             OrderSide.BUY if self.rng.random() < 0.5 else OrderSide.SELL
