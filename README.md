@@ -44,8 +44,9 @@ differentiable function of the student's weights and is maximized by gradient as
 following Moody and Saffell (2001), "Learning to Trade via Direct Reinforcement".
 Weight limits and fees are part of the calculation. Each update averages the newest
 episode and three of the last 32, and gradients are clipped at a norm of 0.05. With
-weaker clipping, single markets chosen by a teacher pushed the policy into a constant
-output in three of four test runs; with this value, in none of four.
+a norm of 0.5, the policy collapsed into a constant output in three of four short tests
+on teacher markets; with 0.05, in none of four. Full training runs can still break down
+(see [Results](#results)).
 Returns are taken from the fundamental price; the evaluation uses traded prices.
 
 **Teacher.** The teacher is trained with PPO. It is rewarded for the student's
@@ -121,8 +122,41 @@ contain information that a student can use.
 
 ## Results
 
-The three conditions are being trained with the current method. Results will be added
-here.
+**A learned teacher did not improve the student.** Each condition was trained with three
+seeds for 600 iterations. Every student was evaluated on 20 held-out episodes of 1,000
+steps in the normal market and in each of nine stress scenarios:
+
+| Strategy | Sharpe ratio, normal | Per training seed (42, 123, 456) | Return | Maximum drawdown | Sharpe ratio, stress |
+|---|---|---|---|---|---|
+| Student, no teacher | 1.15 | 1.15, 1.14, 1.15 | 9.8 % | 1.8 % | 0.37 |
+| Student, random markets | 1.13 | 1.15, 1.14, 1.08 | 9.6 % | 2.0 % | 0.40 |
+| Student, learned teacher | 0.83 | 1.11, 0.78, 0.58 | 7.7 % | 3.5 % | 0.25 |
+| Equal weight | 0.44 | | 3.8 % | 6.3 % | 0.08 |
+| Buy and hold | 0.42 | | 3.7 % | 6.4 % | 0.06 |
+
+- Students trained without a teacher or on random markets beat all eleven baselines in
+  the normal market with every seed. They hold almost only cash in bear markets and are
+  fully invested in bull markets.
+- The learned teacher has the lowest average. Its difference to no teacher is -0.32 in
+  the normal market (95 % confidence interval -0.98 to 0.34, p = 0.17) and -0.11 under
+  stress (-0.31 to 0.08, p = 0.13). Three seeds are not enough to conclude that it is
+  worse.
+- Random markets and no teacher perform about equally well, also under stress.
+
+The low average of the learned teacher comes from two runs whose training broke down.
+One run on random markets broke down as well, but recovered. Without a teacher, no run
+broke down:
+
+![Sharpe ratio on the reference markets during training](docs/results/three-conditions/training.png)
+
+![Sharpe ratio per scenario](docs/results/three-conditions/scenarios.png)
+
+All strategies except holding cash lose money in the flash crash. With high fees, one student without a
+teacher falls far below equal weight.
+
+Data: `docs/results/three-conditions`. Figures: `scripts/plot_conditions.py`.
+
+### Earlier results
 
 An earlier student, trained with PPO and without a teacher (1,000 iterations, seed 42),
 did not beat equal weight on 20 held-out episodes of 1,000 steps:
@@ -173,8 +207,9 @@ corrections:
   prices. A simple rule with the same information is a strong baseline.
 - The teacher receives one noisy reward per episode and is updated rarely, so it may
   need more training than the student.
-- Sharpe ratios vary strongly between episodes, so conclusions need several
-  training seeds.
+- Training on markets chosen by a teacher or at random is not reliably stable. The
+  comparison therefore reflects both the choice of markets and the stability of training.
+- Three training seeds per condition only reveal large differences.
 - The GPU market has not been updated with these corrections and is disabled.
 
 ## Repository layout
